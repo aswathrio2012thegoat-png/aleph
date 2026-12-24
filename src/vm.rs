@@ -1,0 +1,677 @@
+use crate::ast::*;
+use std::collections::HashMap;
+use std::fmt;
+
+#[derive(Debug, Clone)]
+pub enum Value {
+    Num(f64),
+    Bool(bool),
+    Str(String),
+    List(Vec<Value>),
+    Void,
+}
+
+impl Value {
+    pub fn as_num(&self) -> Result<f64, String> {
+        match self {
+            Value::Num(v) => Ok(*v),
+            Value::Bool(b) => Ok(if *b { 1.0 } else { 0.0 }),
+            other => Err(format!("expected number, got {}", other)),
+        }
+    }
+    pub fn as_bool(&self) -> Result<bool, String> {
+        match self {
+            Value::Bool(b) => Ok(*b),
+            Value::Num(v) => Ok(*v != 0.0),
+            other => Err(format!("expected bool, got {}", other)),
+        }
+    }
+}
+
+impl fmt::Display for Value {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Value::Num(v) => {
+                if v.fract().abs() < 1e-12 && v.abs() < 1e15 {
+                    write!(f, "{}", v.round() as i64)
+                } else {
+                    write!(f, "{:.6}", v)
+                }
+            }
+            Value::Bool(b) => write!(f, "{}", b),
+            Value::Str(s) => write!(f, "{}", s),
+            Value::List(vs) => {
+                write!(f, "[")?;
+                for (i, v) in vs.iter().enumerate() {
+                    if i > 0 { write!(f, ", ")?; }
+                    write!(f, "{}", v)?;
+                }
+                write!(f, "]")
+            }
+            Value::Void => write!(f, "void"),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum Op {
+    Push(Value),
+    Load(usize),
+    Store(usize),
+    LoadGlobal(String),
+    StoreGlobal(String),
+    MakeList(usize),
+    IndexGet,
+    IndexSet(usize),
+    Neg,
+    Not,
+    Bin(BinOp),
+    Jump(usize),
+    JumpIfFalse(usize),
+    Call(String, usize),
+    Out,
+    Assert(Option<String>),
+    Pop,
+    Return,
+}
+
+#[derive(Debug, Clone)]
+struct CompiledFn {
+    params: Vec<String>,
+    locals_count: usize,
+    code: Vec<Op>,
+}
+
+struct Compiler {
+    locals: HashMap<String, usize>,
+    code: Vec<Op>,
+}
+
+impl Compiler {
+    fn new(params: &[Param]) -> Self {
+        let mut locals = HashMap::new();
+        for (i, p) in params.iter().enumerate() {
+            locals.insert(p.name.clone(), i);
+        }
+        Self { locals, code: Vec::new() }
+    }
+
+    fn alloc_local(&mut self, name: &str) -> usize {
+        let idx = self.locals.len();
+        self.locals.insert(name.to_string(), idx);
+        idx
+    }
+
+    fn compile_block(&mut self, b: &Block, keep_tail: bool) {
+        for s in &b.stmts {
+            self.compile_stmt(s);
+        }
+        if let Some(t) = &b.tail {
+            self.compile_expr(t);
+            if !keep_tail {
+                self.code.push(Op::Pop);
+            }
+        } else if keep_tail {
+            self.code.push(Op::Push(Value::Void));
+        }
+    }
+
+    fn compile_stmt(&mut self, s: &Stmt) {
+        match s {
+            Stmt::Let(l) => {
+                self.compile_expr(&l.init);
+                let slot = self.alloc_local(&l.name);
+                if l.is_out {
+                    self.code.push(Op::Store(slot));
+                    self.code.push(Op::Load(slot));
+                    self.code.push(Op::Out);
+                } else {
+                    self.code.push(Op::Store(slot));
+                }
+            }
+            Stmt::Assign { name, index, value, .. } => {
+                if let Some(idx_e) = index {
+                    self.compile_expr(idx_e);
+                    self.compile_expr(value);
+                    if let Some(&slot) = self.locals.get(name) {
+                        self.code.push(Op::IndexSet(slot));
+                    }
+                } else {
+                    self.compile_expr(value);
+                    if let Some(&slot) = self.locals.get(name) {
+                        self.code.push(Op::Store(slot));
+                    } else {
+                        self.code.push(Op::StoreGlobal(name.clone()));
+                    }
+                }
+            }
+            Stmt::Assert { cond, msg, .. } => {
+                self.compile_expr(cond);
+                self.code.push(Op::Assert(msg.clone()));
+            }
+            Stmt::Out { value, .. } => {
+                self.compile_expr(value);
+                self.code.push(Op::Out);
+            }
+            Stmt::Return { value, .. } => {
+                if let Some(v) = value {
+                    self.compile_expr(v);
+                } else {
+                    self.code.push(Op::Push(Value::Void));
+                }
+                self.code.push(Op::Return);
+            }
+            Stmt::For { var, start, end, inclusive, body, .. } => {
+                self.compile_expr(start);
+                let slot = self.alloc_local(var);
+                self.code.push(Op::Store(slot));
+                let end_slot = self.alloc_local(&format!("__end_{}", slot));
+                self.compile_expr(end);
+                self.code.push(Op::Store(end_slot));
+
+                let loop_top = self.code.len();
+                self.code.push(Op::Load(slot));
+                self.code.push(Op::Load(end_slot));
+                self.code.push(Op::Bin(if *inclusive { BinOp::Le } else { BinOp::Lt }));
+                let exit_j = self.code.len();
+                self.code.push(Op::JumpIfFalse(0));
+
+                self.compile_block(body, false);
+
+                self.code.push(Op::Load(slot));
+                self.code.push(Op::Push(Value::Num(1.0)));
+                self.code.push(Op::Bin(BinOp::Add));
+                self.code.push(Op::Store(slot));
+                self.code.push(Op::Jump(loop_top));
+                let exit_pos = self.code.len();
+                self.code[exit_j] = Op::JumpIfFalse(exit_pos);
+            }
+            Stmt::While { cond, body, .. } => {
+                let loop_top = self.code.len();
+                self.compile_expr(cond);
+                let exit_j = self.code.len();
+                self.code.push(Op::JumpIfFalse(0));
+                self.compile_block(body, false);
+                self.code.push(Op::Jump(loop_top));
+                let exit_pos = self.code.len();
+                self.code[exit_j] = Op::JumpIfFalse(exit_pos);
+            }
+            Stmt::Expr { expr, .. } => {
+                self.compile_expr(expr);
+                self.code.push(Op::Pop);
+            }
+        }
+    }
+
+    fn compile_expr(&mut self, e: &Expr) {
+        match &e.kind {
+            ExprKind::Int(v, u) => {
+                let scale = u.map(|(_, s)| s).unwrap_or(1.0);
+                self.code.push(Op::Push(Value::Num((*v as f64) * scale)));
+            }
+            ExprKind::Float(v, u) => {
+                let scale = u.map(|(_, s)| s).unwrap_or(1.0);
+                self.code.push(Op::Push(Value::Num(*v * scale)));
+            }
+            ExprKind::Bool(b) => self.code.push(Op::Push(Value::Bool(*b))),
+            ExprKind::Str(s) => self.code.push(Op::Push(Value::Str(s.clone()))),
+            ExprKind::Var(n) => {
+                if let Some(&slot) = self.locals.get(n) {
+                    self.code.push(Op::Load(slot));
+                } else if n == "pi" {
+                    self.code.push(Op::Push(Value::Num(std::f64::consts::PI)));
+                } else if n == "tau" {
+                    self.code.push(Op::Push(Value::Num(std::f64::consts::TAU)));
+                } else if n == "e" {
+                    self.code.push(Op::Push(Value::Num(std::f64::consts::E)));
+                } else {
+                    self.code.push(Op::LoadGlobal(n.clone()));
+                }
+            }
+            ExprKind::List(es) => {
+                for x in es {
+                    self.compile_expr(x);
+                }
+                self.code.push(Op::MakeList(es.len()));
+            }
+            ExprKind::Index { target, index } => {
+                self.compile_expr(target);
+                self.compile_expr(index);
+                self.code.push(Op::IndexGet);
+            }
+            ExprKind::Unary { op, expr } => {
+                self.compile_expr(expr);
+                match op {
+                    UnOp::Neg => self.code.push(Op::Neg),
+                    UnOp::Not => self.code.push(Op::Not),
+                }
+            }
+            ExprKind::Binary { op: BinOp::And, lhs, rhs } => {
+                self.compile_expr(lhs);
+                let jf = self.code.len();
+                self.code.push(Op::JumpIfFalse(0));
+                self.compile_expr(rhs);
+                let je = self.code.len();
+                self.code.push(Op::Jump(0));
+                let f_pos = self.code.len();
+                self.code[jf] = Op::JumpIfFalse(f_pos);
+                self.code.push(Op::Push(Value::Bool(false)));
+                let end_pos = self.code.len();
+                self.code[je] = Op::Jump(end_pos);
+            }
+            ExprKind::Binary { op: BinOp::Or, lhs, rhs } => {
+                self.compile_expr(lhs);
+                let jf = self.code.len();
+                self.code.push(Op::JumpIfFalse(0));
+                self.code.push(Op::Push(Value::Bool(true)));
+                let je = self.code.len();
+                self.code.push(Op::Jump(0));
+                let r_pos = self.code.len();
+                self.code[jf] = Op::JumpIfFalse(r_pos);
+                self.compile_expr(rhs);
+                let end_pos = self.code.len();
+                self.code[je] = Op::Jump(end_pos);
+            }
+            ExprKind::Binary { op, lhs, rhs } => {
+                self.compile_expr(lhs);
+                self.compile_expr(rhs);
+                self.code.push(Op::Bin(*op));
+            }
+            ExprKind::NamedCall { name, args } => {
+                for a in args {
+                    self.compile_expr(&a.value);
+                }
+                self.code.push(Op::Call(name.clone(), args.len()));
+            }
+            ExprKind::If { cond, then_br, else_br } => {
+                self.compile_expr(cond);
+                let jf = self.code.len();
+                self.code.push(Op::JumpIfFalse(0));
+                self.compile_block(then_br, true);
+                let je = self.code.len();
+                self.code.push(Op::Jump(0));
+                let else_pos = self.code.len();
+                self.code[jf] = Op::JumpIfFalse(else_pos);
+                if let Some(el) = else_br {
+                    self.compile_block(el, true);
+                } else {
+                    self.code.push(Op::Push(Value::Void));
+                }
+                let end_pos = self.code.len();
+                self.code[je] = Op::Jump(end_pos);
+            }
+            ExprKind::Block(b) => self.compile_block(b, true),
+            ExprKind::Range(a, b) | ExprKind::RangeInclusive(a, b) => {
+                self.compile_expr(a);
+                self.compile_expr(b);
+                self.code.push(Op::MakeList(2));
+            }
+        }
+    }
+}
+
+pub struct VmResult {
+    pub value: Value,
+    pub outputs: Vec<String>,
+    pub instructions_executed: usize,
+}
+
+pub fn run_program(prog: &Program) -> Result<VmResult, String> {
+    let mut fns: HashMap<String, CompiledFn> = HashMap::new();
+    let mut globals: HashMap<String, Value> = HashMap::new();
+    let mut outputs: Vec<String> = Vec::new();
+    let mut steps = 0usize;
+
+    for item in &prog.items {
+        if let Item::Fn(f) = item {
+            let mut c = Compiler::new(&f.params);
+            c.compile_block(&f.body, true);
+            c.code.push(Op::Return);
+            fns.insert(
+                f.name.clone(),
+                CompiledFn {
+                    params: f.params.iter().map(|p| p.name.clone()).collect(),
+                    locals_count: c.locals.len(),
+                    code: c.code,
+                },
+            );
+        }
+    }
+
+    for item in &prog.items {
+        if let Item::GlobalLet(l) = item {
+            let mut c = Compiler::new(&[]);
+            c.compile_expr(&l.init);
+            c.code.push(Op::Return);
+            let cf = CompiledFn { params: Vec::new(), locals_count: c.locals.len(), code: c.code };
+            let v = exec_fn(&cf, &[], &fns, &mut globals, &mut outputs, &mut steps, 0)?;
+            if l.is_out {
+                outputs.push(format!("{}", v));
+            }
+            globals.insert(l.name.clone(), v);
+        }
+    }
+
+    let val = if let Some(main_fn) = fns.get("main") {
+        exec_fn(main_fn, &[], &fns, &mut globals, &mut outputs, &mut steps, 0)?
+    } else {
+        Value::Void
+    };
+
+    Ok(VmResult { value: val, outputs, instructions_executed: steps })
+}
+
+fn exec_fn(
+    f: &CompiledFn,
+    args: &[Value],
+    fns: &HashMap<String, CompiledFn>,
+    globals: &mut HashMap<String, Value>,
+    outputs: &mut Vec<String>,
+    steps: &mut usize,
+    depth: usize,
+) -> Result<Value, String> {
+    if depth > 256 {
+        return Err("recursion depth limit exceeded".into());
+    }
+    let mut locals = vec![Value::Void; f.locals_count];
+    for (i, a) in args.iter().enumerate() {
+        if i < locals.len() {
+            locals[i] = a.clone();
+        }
+    }
+    let mut stack: Vec<Value> = Vec::new();
+    let mut ip = 0usize;
+
+    while ip < f.code.len() {
+        *steps += 1;
+        if *steps > 2_000_000 {
+            return Err("execution step budget exceeded".into());
+        }
+        let op = &f.code[ip];
+        ip += 1;
+        match op {
+            Op::Push(v) => stack.push(v.clone()),
+            Op::Load(i) => stack.push(locals[*i].clone()),
+            Op::Store(i) => {
+                let v = stack.pop().ok_or("stack underflow")?;
+                locals[*i] = v;
+            }
+            Op::LoadGlobal(n) => {
+                let v = globals.get(n).cloned().ok_or_else(|| format!("undefined variable '{}'", n))?;
+                stack.push(v);
+            }
+            Op::StoreGlobal(n) => {
+                let v = stack.pop().ok_or("stack underflow")?;
+                globals.insert(n.clone(), v);
+            }
+            Op::MakeList(k) => {
+                let mut elems = Vec::with_capacity(*k);
+                for _ in 0..*k {
+                    elems.push(stack.pop().ok_or("stack underflow")?);
+                }
+                elems.reverse();
+                stack.push(Value::List(elems));
+            }
+            Op::IndexGet => {
+                let idx = stack.pop().ok_or("stack underflow")?.as_num()? as isize;
+                let list = stack.pop().ok_or("stack underflow")?;
+                match list {
+                    Value::List(vs) => {
+                        if idx < 0 || idx as usize >= vs.len() {
+                            return Err(format!("index {} out of bounds (len {})", idx, vs.len()));
+                        }
+                        stack.push(vs[idx as usize].clone());
+                    }
+                    other => return Err(format!("cannot index {}", other)),
+                }
+            }
+            Op::IndexSet(slot) => {
+                let val = stack.pop().ok_or("stack underflow")?;
+                let idx = stack.pop().ok_or("stack underflow")?.as_num()? as isize;
+                match &mut locals[*slot] {
+                    Value::List(vs) => {
+                        if idx < 0 || idx as usize >= vs.len() {
+                            return Err(format!("index {} out of bounds (len {})", idx, vs.len()));
+                        }
+                        vs[idx as usize] = val;
+                    }
+                    other => return Err(format!("cannot index-assign {}", other)),
+                }
+            }
+            Op::Neg => {
+                let v = stack.pop().ok_or("stack underflow")?.as_num()?;
+                stack.push(Value::Num(-v));
+            }
+            Op::Not => {
+                let v = stack.pop().ok_or("stack underflow")?.as_bool()?;
+                stack.push(Value::Bool(!v));
+            }
+            Op::Bin(bop) => {
+                let rhs = stack.pop().ok_or("stack underflow")?;
+                let lhs = stack.pop().ok_or("stack underflow")?;
+                let res = match bop {
+                    BinOp::Add => match (&lhs, &rhs) {
+                        (Value::Str(a), b) => Value::Str(format!("{}{}", a, b)),
+                        (a, Value::Str(b)) => Value::Str(format!("{}{}", a, b)),
+                        _ => Value::Num(lhs.as_num()? + rhs.as_num()?),
+                    },
+                    BinOp::Sub => Value::Num(lhs.as_num()? - rhs.as_num()?),
+                    BinOp::Mul => Value::Num(lhs.as_num()? * rhs.as_num()?),
+                    BinOp::Div => {
+                        let d = rhs.as_num()?;
+                        if d == 0.0 { return Err("runtime division by zero".into()); }
+                        Value::Num(lhs.as_num()? / d)
+                    }
+                    BinOp::Mod => {
+                        let d = rhs.as_num()?;
+                        if d == 0.0 { return Err("runtime modulo by zero".into()); }
+                        Value::Num(lhs.as_num()? % d)
+                    }
+                    BinOp::Pow => Value::Num(lhs.as_num()?.powf(rhs.as_num()?)),
+                    BinOp::Eq => match (&lhs, &rhs) {
+                        (Value::Str(a), Value::Str(b)) => Value::Bool(a == b),
+                        (Value::Bool(a), Value::Bool(b)) => Value::Bool(a == b),
+                        _ => Value::Bool((lhs.as_num()? - rhs.as_num()?).abs() < 1e-12),
+                    },
+                    BinOp::Ne => match (&lhs, &rhs) {
+                        (Value::Str(a), Value::Str(b)) => Value::Bool(a != b),
+                        (Value::Bool(a), Value::Bool(b)) => Value::Bool(a != b),
+                        _ => Value::Bool((lhs.as_num()? - rhs.as_num()?).abs() >= 1e-12),
+                    },
+                    BinOp::Lt => Value::Bool(lhs.as_num()? < rhs.as_num()?),
+                    BinOp::Le => Value::Bool(lhs.as_num()? <= rhs.as_num()?),
+                    BinOp::Gt => Value::Bool(lhs.as_num()? > rhs.as_num()?),
+                    BinOp::Ge => Value::Bool(lhs.as_num()? >= rhs.as_num()?),
+                    BinOp::And => Value::Bool(lhs.as_bool()? && rhs.as_bool()?),
+                    BinOp::Or => Value::Bool(lhs.as_bool()? || rhs.as_bool()?),
+                    BinOp::Implies => Value::Bool(!lhs.as_bool()? || rhs.as_bool()?),
+                };
+                stack.push(res);
+            }
+            Op::Jump(t) => ip = *t,
+            Op::JumpIfFalse(t) => {
+                let cond = stack.pop().ok_or("stack underflow")?.as_bool()?;
+                if !cond {
+                    ip = *t;
+                }
+            }
+            Op::Call(name, argc) => {
+                let mut call_args = Vec::with_capacity(*argc);
+                for _ in 0..*argc {
+                    call_args.push(stack.pop().ok_or("stack underflow")?);
+                }
+                call_args.reverse();
+                if let Some(target) = fns.get(name) {
+                    if call_args.len() != target.params.len() {
+                        return Err(format!("'{}' expects {} args, got {}", name, target.params.len(), call_args.len()));
+                    }
+                    let rv = exec_fn(target, &call_args, fns, globals, outputs, steps, depth + 1)?;
+                    stack.push(rv);
+                } else {
+                    let rv = call_builtin(name, &call_args, outputs)?;
+                    stack.push(rv);
+                }
+            }
+            Op::Out => {
+                let v = stack.pop().ok_or("stack underflow")?;
+                outputs.push(format!("{}", v));
+            }
+            Op::Assert(msg) => {
+                let ok = stack.pop().ok_or("stack underflow")?.as_bool()?;
+                if !ok {
+                    return Err(format!("assertion failed: {}", msg.as_deref().unwrap_or("condition false")));
+                }
+            }
+            Op::Pop => {
+                let _ = stack.pop();
+            }
+            Op::Return => {
+                return Ok(stack.pop().unwrap_or(Value::Void));
+            }
+        }
+    }
+
+    Ok(Value::Void)
+}
+
+fn call_builtin(name: &str, args: &[Value], outputs: &mut Vec<String>) -> Result<Value, String> {
+    match name {
+        "print" => {
+            let line = args.iter().map(|v| format!("{}", v)).collect::<Vec<_>>().join(" ");
+            outputs.push(line);
+            Ok(Value::Void)
+        }
+        "sin" => Ok(Value::Num(args[0].as_num()?.sin())),
+        "cos" => Ok(Value::Num(args[0].as_num()?.cos())),
+        "tan" => Ok(Value::Num(args[0].as_num()?.tan())),
+        "sqrt" => {
+            let x = args[0].as_num()?;
+            if x < 0.0 { return Err("sqrt of negative number".into()); }
+            Ok(Value::Num(x.sqrt()))
+        }
+        "abs" => Ok(Value::Num(args[0].as_num()?.abs())),
+        "min" => {
+            if args.is_empty() { return Err("min expects at least 1 arg".into()); }
+            let mut m = args[0].as_num()?;
+            for a in &args[1..] { m = m.min(a.as_num()?); }
+            Ok(Value::Num(m))
+        }
+        "max" => {
+            if args.is_empty() { return Err("max expects at least 1 arg".into()); }
+            let mut m = args[0].as_num()?;
+            for a in &args[1..] { m = m.max(a.as_num()?); }
+            Ok(Value::Num(m))
+        }
+        "clamp" => Ok(Value::Num(args[0].as_num()?.max(args[1].as_num()?).min(args[2].as_num()?))),
+        "floor" => Ok(Value::Num(args[0].as_num()?.floor())),
+        "ceil" => Ok(Value::Num(args[0].as_num()?.ceil())),
+        "exp" => Ok(Value::Num(args[0].as_num()?.exp())),
+        "log" => {
+            let x = args[0].as_num()?;
+            if x <= 0.0 { return Err("log of non-positive number".into()); }
+            Ok(Value::Num(x.ln()))
+        }
+        "pow" => Ok(Value::Num(args[0].as_num()?.powf(args[1].as_num()?))),
+        "len" => match &args[0] {
+            Value::List(vs) => Ok(Value::Num(vs.len() as f64)),
+            Value::Str(s) => Ok(Value::Num(s.chars().count() as f64)),
+            _ => Err("len expects list or string".into()),
+        },
+        // ── Native Mathematics & Logic Engine builtins (v0.4.0) ──
+        "is_prime" => {
+            let n = args[0].as_num()?;
+            if n < 0.0 { return Ok(Value::Bool(false)); }
+            Ok(Value::Bool(crate::math::foundational::is_prime(n.round() as u64)))
+        }
+        "gcd" => {
+            let a = args[0].as_num()?.round() as i128;
+            let b = args[1].as_num()?.round() as i128;
+            Ok(Value::Num(crate::math::foundational::gcd_i128(a, b) as f64))
+        }
+        "lcm" => {
+            let a = args[0].as_num()?.round() as i128;
+            let b = args[1].as_num()?.round() as i128;
+            let r = crate::math::foundational::lcm_i128(a, b).map_err(|e| e.to_string())?;
+            Ok(Value::Num(r as f64))
+        }
+        "mod_pow" => {
+            let base = args[0].as_num()?.round() as u64;
+            let exp = args[1].as_num()?.round() as u64;
+            let m = args[2].as_num()?.round() as u64;
+            if m == 0 { return Err("mod_pow modulus must be > 0".into()); }
+            Ok(Value::Num(crate::math::foundational::mod_pow(base, exp, m) as f64))
+        }
+        "totient" => {
+            let n = args[0].as_num()?.round().max(0.0) as u64;
+            Ok(Value::Num(crate::math::foundational::totient(n) as f64))
+        }
+        "ncr" => {
+            let n = args[0].as_num()?.round().max(0.0) as u64;
+            let r = args[1].as_num()?.round().max(0.0) as u64;
+            let v = crate::math::discrete_adv::n_choose_r(n, r).map_err(|e| e.to_string())?;
+            Ok(Value::Num(v as f64))
+        }
+        "npr" => {
+            let n = args[0].as_num()?.round().max(0.0) as u64;
+            let r = args[1].as_num()?.round().max(0.0) as u64;
+            let v = crate::math::discrete_adv::n_perm_r(n, r).map_err(|e| e.to_string())?;
+            Ok(Value::Num(v as f64))
+        }
+        "catalan" => {
+            let n = args[0].as_num()?.round().max(0.0) as u64;
+            let v = crate::math::discrete_adv::catalan(n).map_err(|e| e.to_string())?;
+            Ok(Value::Num(v as f64))
+        }
+        "fib_exact" => {
+            let n = args[0].as_num()?.round().max(0.0) as u32;
+            let v = crate::math::foundational::fib_u128(n).map_err(|e| e.to_string())?;
+            Ok(Value::Num(v as f64))
+        }
+        "normal_cdf" => {
+            let x = args[0].as_num()?;
+            let mu = args.get(1).map(|v| v.as_num()).transpose()?.unwrap_or(0.0);
+            let sigma = args.get(2).map(|v| v.as_num()).transpose()?.unwrap_or(1.0);
+            let v = crate::math::prob_stats::normal_cdf(x, mu, sigma).map_err(|e| e.to_string())?;
+            Ok(Value::Num(v))
+        }
+        "entropy_bits" => match &args[0] {
+            Value::List(vs) => {
+                let ps: Result<Vec<f64>, String> = vs.iter().map(|v| v.as_num()).collect();
+                let v = crate::math::prob_stats::shannon_entropy_bits(&ps?).map_err(|e| e.to_string())?;
+                Ok(Value::Num(v))
+            }
+            _ => Err("entropy_bits expects a list of probabilities".into()),
+        },
+        "mat_det2" => {
+            if args.len() != 4 { return Err("mat_det2 expects 4 args (a, b, c, d)".into()); }
+            let r0 = [args[0].as_num()?, args[1].as_num()?];
+            let r1 = [args[2].as_num()?, args[3].as_num()?];
+            let m = crate::math::algebra::Matrix::from_rows(&[&r0[..], &r1[..]])
+                .map_err(|e| e.to_string())?;
+            let d = m.det().map_err(|e| e.to_string())?;
+            Ok(Value::Num(d))
+        }
+        "mandelbrot" => {
+            let re = args[0].as_num()?;
+            let im = args[1].as_num()?;
+            let max_it = args.get(2).map(|v| v.as_num()).transpose()?.unwrap_or(100.0).max(1.0) as u32;
+            Ok(Value::Num(crate::math::discrete_adv::mandelbrot_escape(re, im, max_it) as f64))
+        }
+        "sha256_hex" => match &args[0] {
+            Value::Str(s) => Ok(Value::Str(crate::math::applied::sha256_hex(s.as_bytes()))),
+            _ => Err("sha256_hex expects a string".into()),
+        },
+        "sat_check" => match &args[0] {
+            Value::Str(s) => {
+                let p = crate::logic::propositional::parse_prop(s)?;
+                Ok(Value::Bool(matches!(
+                    crate::logic::propositional::check_sat(&p),
+                    crate::logic::propositional::SatResult::Sat(_)
+                )))
+            }
+            _ => Err("sat_check expects a formula string".into()),
+        },
+        "consume" | "close" | "free" | "drop" => Ok(Value::Void),
+        other => Err(format!("unknown function '{}'", other)),
+    }
+}

@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-test-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Run unit tests
+        run: cargo test --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Verify < 10 MB core target & module audit
+        run: |
+          ./target/release/aleph audit
+          BYTES=$(stat -c "%s" target/release/aleph)
+          echo "Binary size: ${BYTES} bytes"
+          test "${BYTES}" -lt 10485760
+
+      - name: Verify examples & Sculta-Pipe CAD
+        run: |
+          ./target/release/aleph prove examples/proofs.al
+          ./target/release/aleph run examples/proofs.al
+          ./target/release/aleph inspect examples/sculta_gridfinity.al
+          ./target/release/aleph inspect examples/sculta_gear.al
+          ./target/release/aleph ir examples/proofs.al > /dev/null
+
+      - name: Smoke-test MCP server & Python adapters
+        run: |
+          printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}\n{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"aleph_math","arguments":{"op":"prime","args":["1000000007"]}}}\n' | ./target/release/aleph mcp | tee /tmp/mcp_out.jsonl
+          grep -q '"protocolVersion":"2025-03-26"' /tmp/mcp_out.jsonl
+          grep -q '"aleph_cad_inspect"' /tmp/mcp_out.jsonl
+          grep -q '"text":"true"' /tmp/mcp_out.jsonl
+          python3 -m py_compile plugin/adapters/aleph_plugin.py plugin/adapters/generate_schemas.py bench/ai_feedback_loop.py bench/bench_v04.py
+
+      - name: Check no OpenRouter secrets committed
+        run: |
+          if git grep -n "sk-or-v1-" -- ':(exclude).github/workflows/ci.yml'; then
+            echo "ERROR: possible API key found!"
+            exit 1
+          fi

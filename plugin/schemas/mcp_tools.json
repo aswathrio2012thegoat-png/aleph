@@ -1,0 +1,203 @@
+[
+  {
+    "name": "aleph_check",
+    "description": "Type-check, dimensional-unit-check, and formally verify ALEPH source code using the built-in hyper-math prover.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "description": "ALEPH (.al) source code to verify."
+        }
+      },
+      "required": [
+        "code"
+      ]
+    }
+  },
+  {
+    "name": "aleph_prove",
+    "description": "Return detailed formal proof certificates (PROVED, REFUTED with counterexample, or UNPROVED) for ALEPH code.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "description": "ALEPH (.al) source code to verify."
+        }
+      },
+      "required": [
+        "code"
+      ]
+    }
+  },
+  {
+    "name": "aleph_run",
+    "description": "Verify and execute ALEPH code on the built-in bytecode VM (with native Math & Logic builtins). Refuses execution if proofs are refuted or unit errors exist.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "description": "ALEPH (.al) source code containing fn main()."
+        }
+      },
+      "required": [
+        "code"
+      ]
+    }
+  },
+  {
+    "name": "aleph_distill",
+    "description": "Run semantic necessity analysis (PDG backward slicing, prover branch/guard subsumption, copy propagation, CSE) and return minimal distilled ALEPH code with savings stats.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "description": "ALEPH (.al) source code to prune and optimize."
+        }
+      },
+      "required": [
+        "code"
+      ]
+    }
+  },
+  {
+    "name": "aleph_ir",
+    "description": "Lower ALEPH source to Universal Shared IR (IR1), fold constants/ground math, detect recursive SCCs & topological order, check precondition SAT, and verify round-trip fidelity.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "description": "ALEPH (.al) source code."
+        }
+      },
+      "required": [
+        "code"
+      ]
+    }
+  },
+  {
+    "name": "aleph_pack",
+    "description": "Compress ALEPH (.al) source into lossless bijective compact AI wire format (@ALC1).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "description": "ALEPH (.al) source code."
+        }
+      },
+      "required": [
+        "code"
+      ]
+    }
+  },
+  {
+    "name": "aleph_unpack",
+    "description": "Decode lossless @ALC1 wire format back into canonically formatted human ALEPH (.al) code.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "packed": {
+          "type": "string",
+          "description": "@ALC1 compact wire-format payload."
+        }
+      },
+      "required": [
+        "packed"
+      ]
+    }
+  },
+  {
+    "name": "aleph_math",
+    "description": "Invoke ALEPH's pure-Rust Mathematics Engine directly (ops: prime, factor, gcd, lcm, modpow, totient, fib, ncr, npr, catalan, det2, normal_cdf, entropy, fft, sha256, mandelbrot, list).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "op": {
+          "type": "string",
+          "description": "Math operation name (e.g. 'prime', 'factor', 'gcd', 'ncr', 'det2', 'fft', 'sha256', 'list')."
+        },
+        "args": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "String arguments passed to the math operation."
+        }
+      },
+      "required": [
+        "op"
+      ]
+    }
+  },
+  {
+    "name": "aleph_logic",
+    "description": "Invoke ALEPH's pure-Rust Logic Engine directly (ops: sat, taut, unsat, models, cnf, list) using Tseitin CNF + DPLL SAT.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "op": {
+          "type": "string",
+          "description": "Logic operation: 'sat', 'taut', 'unsat', 'models', 'cnf', or 'list'."
+        },
+        "formula": {
+          "type": "string",
+          "description": "Propositional formula, e.g. '(a | b) & (!a | c) & (!b | !c)' (optional for 'list')."
+        }
+      },
+      "required": [
+        "op"
+      ]
+    }
+  },
+  {
+    "name": "aleph_cad_inspect",
+    "description": "Inspect Sculta-Pipe 3D CAD mesh blocks in ALEPH code for watertightness (WT), non-manifold edges (NM), boundary edges (B), Euler characteristic, genus, volume, overhang %, and 256x256 bed fit.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "description": "ALEPH (.al) source containing one or more `mesh` blocks."
+        }
+      },
+      "required": [
+        "code"
+      ]
+    }
+  },
+  {
+    "name": "aleph_build",
+    "description": "Compile ALEPH domain blocks (app/web HTML, game Canvas HTML, Sculta-Pipe CAD .obj/.stl/.3mf/.step/.svg, video .gif/.wav) into a target directory.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "description": "ALEPH (.al) source containing domain blocks."
+        },
+        "out_dir": {
+          "type": "string",
+          "description": "Directory path to write generated artifacts."
+        }
+      },
+      "required": [
+        "code",
+        "out_dir"
+      ]
+    }
+  },
+  {
+    "name": "aleph_audit",
+    "description": "Report ALEPH binary size vs the 10 MB core target, zero-dependency status, and implemented Math/Logic/IR/Domain modules.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "required": []
+    }
+  }
+]

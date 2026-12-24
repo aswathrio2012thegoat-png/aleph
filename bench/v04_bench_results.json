@@ -1,0 +1,120 @@
+{
+  "workloads": {
+    "fib18": {
+      "aleph_verify_and_vm": {
+        "median_ms": 6.049,
+        "min_ms": 5.972,
+        "max_ms": 6.157,
+        "peak_rss_kb": 12160,
+        "sample_out": "VM finished in 91971 instructions."
+      },
+      "python3": {
+        "median_ms": 22.131,
+        "min_ms": 21.823,
+        "max_ms": 22.735,
+        "peak_rss_kb": 12160,
+        "sample_out": "2584"
+      },
+      "node": {
+        "median_ms": 61.644,
+        "min_ms": 56.99,
+        "max_ms": 71.074,
+        "peak_rss_kb": 27512,
+        "sample_out": "2584"
+      },
+      "c_run_only": {
+        "median_ms": 1.997,
+        "min_ms": 1.911,
+        "max_ms": 2.042,
+        "peak_rss_kb": 12160,
+        "sample_out": "2584"
+      },
+      "c_compile_ms": 213.61,
+      "rust_run_only": {
+        "median_ms": 2.693,
+        "min_ms": 2.338,
+        "max_ms": 3.447,
+        "peak_rss_kb": 12160,
+        "sample_out": "2584"
+      },
+      "rust_compile_ms": 154.47,
+      "c_bin_bytes": 15992,
+      "rust_bin_bytes": 4493104
+    },
+    "sha256_cli": {
+      "aleph_math_sha256": {
+        "median_ms": 2.853,
+        "min_ms": 2.529,
+        "max_ms": 3.275,
+        "peak_rss_kb": 12160,
+        "sample_out": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+      },
+      "python3_hashlib": {
+        "median_ms": 26.657,
+        "min_ms": 26.306,
+        "max_ms": 27.706,
+        "peak_rss_kb": 12160,
+        "sample_out": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+      },
+      "node_crypto": {
+        "median_ms": 63.589,
+        "min_ms": 57.149,
+        "max_ms": 68.666,
+        "peak_rss_kb": 25336,
+        "sample_out": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+      }
+    },
+    "prime_m61_cli": {
+      "aleph_math_prime": {
+        "median_ms": 2.653,
+        "min_ms": 2.599,
+        "max_ms": 2.844,
+        "peak_rss_kb": 12160,
+        "sample_out": "true"
+      },
+      "aleph_math_factor_big": {
+        "median_ms": 20.867,
+        "min_ms": 20.559,
+        "max_ms": 21.442,
+        "peak_rss_kb": 12160,
+        "sample_out": "1000000007 * 1000000009"
+      },
+      "aleph_vm_math_bundle": {
+        "median_ms": 2.913,
+        "min_ms": 2.763,
+        "max_ms": 2.984,
+        "peak_rss_kb": 12160,
+        "sample_out": "VM finished in 12 instructions."
+      }
+    },
+    "logic_sat_cli": {
+      "aleph_sat_3cnf": {
+        "median_ms": 2.874,
+        "min_ms": 2.711,
+        "max_ms": 2.995,
+        "peak_rss_kb": 12160,
+        "sample_out": "SAT a=true b=false c=true"
+      },
+      "aleph_taut_mp": {
+        "median_ms": 2.818,
+        "min_ms": 2.711,
+        "max_ms": 2.999,
+        "peak_rss_kb": 12160,
+        "sample_out": "TAUTOLOGY"
+      }
+    }
+  },
+  "footprint": {
+    "aleph_v04_mb": 0.923,
+    "aleph_v04_bytes": 967328,
+    "target_10mb_pass": true,
+    "node_bin_mb": 119.12,
+    "gcc_bin_mb": 0.98
+  },
+  "codecs": {
+    "proofs_al_bytes": 1296,
+    "proofs_alc_bytes": 735,
+    "proofs_alc_saved_pct": 43.3,
+    "proofs_ir1_bytes": 2507
+  }
+}

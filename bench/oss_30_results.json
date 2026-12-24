@@ -1,0 +1,1620 @@
+[
+  {
+    "model": "qwen/qwen3-coder",
+    "api_ms": 32200.5,
+    "finish_reason": "length",
+    "usage": {
+      "prompt_tokens": 908,
+      "completion_tokens": 3000,
+      "total_tokens": 3908,
+      "cost": 0.0032724,
+      "is_byok": false,
+      "prompt_tokens_details": {
+        "cached_tokens": 0,
+        "cache_write_tokens": 0,
+        "audio_tokens": 0,
+        "video_tokens": 0
+      },
+      "cost_details": {
+        "upstream_inference_cost": 0.0032724,
+        "upstream_inference_prompt_cost": 0.0002724,
+        "upstream_inference_completions_cost": 0.003
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0,
+        "image_tokens": 0,
+        "audio_tokens": 0
+      }
+    },
+    "langs": {
+      "aleph": {
+        "pass": false,
+        "loc": 64,
+        "bytes": 1325,
+        "est_tokens": 469,
+        "detail": "error: [ERR E107] 18:35: expected expression, found RBracket",
+        "meta": {}
+      },
+      "python": {
+        "pass": false,
+        "loc": 173,
+        "bytes": 5238,
+        "est_tokens": 1538,
+        "detail": "nums=True([25.0, 5050.0, 610.0, 2000.0, 2.0]) stl_wt=False(tris=200,B=6,NM=24)",
+        "meta": {
+          "nums_ok": true,
+          "wt_ok": false,
+          "tris": 200
+        }
+      },
+      "js": {
+        "pass": false,
+        "loc": 0,
+        "bytes": 0,
+        "est_tokens": 0,
+        "detail": "missing block (finish=length)"
+      },
+      "rust": {
+        "pass": false,
+        "loc": 0,
+        "bytes": 0,
+        "est_tokens": 0,
+        "detail": "missing block (finish=length)"
+      }
+    }
+  },
+  {
+    "model": "qwen/qwen3-coder-30b-a3b-instruct",
+    "api_ms": 7180.8,
+    "finish_reason": "length",
+    "usage": {
+      "prompt_tokens": 908,
+      "completion_tokens": 3000,
+      "total_tokens": 3908,
+      "cost": 0.0019362,
+      "is_byok": false,
+      "prompt_tokens_details": {
+        "cached_tokens": 0,
+        "cache_write_tokens": 0,
+        "audio_tokens": 0,
+        "video_tokens": 0
+      },
+      "cost_details": {
+        "upstream_inference_cost": 0.0019362,
+        "upstream_inference_prompt_cost": 0.0001362,
+        "upstream_inference_completions_cost": 0.0018
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0,
+        "image_tokens": 0,
+        "audio_tokens": 0
+      }
+    },
+    "langs": {
+      "aleph": {
+        "pass": false,
+        "loc": 44,
+        "bytes": 1242,
+        "est_tokens": 474,
+        "detail": "[REFUTED ] postcondition safe_div (CounterexampleProbe) 1:80 \u2014 counterexample found: (a = 0.5000, b ",
+        "meta": {}
+      },
+      "python": {
+        "pass": false,
+        "loc": 136,
+        "bytes": 2591,
+        "est_tokens": 744,
+        "detail": "nums=True([25.0, 5050.0, 610.0, 2000.0, 2.0]) stl_wt=False(tris=10,B=9,NM=1)",
+        "meta": {
+          "nums_ok": true,
+          "wt_ok": false,
+          "tris": 10
+        }
+      },
+      "js": {
+        "pass": false,
+        "loc": 145,
+        "bytes": 2652,
+        "est_tokens": 821,
+        "detail": "nums=True([25.0, 5050.0, 610.0, 2000.0, 2.0]) stl_wt=False(tris=10,B=9,NM=1)",
+        "meta": {
+          "nums_ok": true,
+          "wt_ok": false,
+          "tris": 10
+        }
+      },
+      "rust": {
+        "pass": false,
+        "loc": 0,
+        "bytes": 0,
+        "est_tokens": 0,
+        "detail": "missing block (finish=length)"
+      }
+    }
+  },
+  {
+    "model": "qwen/qwen3-coder-next",
+    "api_ms": 44339.9,
+    "finish_reason": "length",
+    "usage": {
+      "prompt_tokens": 908,
+      "completion_tokens": 3000,
+      "total_tokens": 3908,
+      "cost": 0.00250896,
+      "is_byok": false,
+      "prompt_tokens_details": {
+        "cached_tokens": 0,
+        "cache_write_tokens": 0,
+        "audio_tokens": 0,
+        "video_tokens": 0
+      },
+      "cost_details": {
+        "upstream_inference_cost": 0.00250896,
+        "upstream_inference_prompt_cost": 0.00010896,
+        "upstream_inference_completions_cost": 0.0024
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0,
+        "image_tokens": 0,
+        "audio_tokens": 0
+      }
+    },
+    "langs": {
+      "aleph": {
+        "pass": false,
+        "loc": 46,
+        "bytes": 1161,
+        "est_tokens": 466,
+        "detail": "[REFUTED ] postcondition safe_div (CounterexampleProbe) 1:69 \u2014 counterexample found: (a = -5.0000, b",
+        "meta": {}
+      },
+      "python": {
+        "pass": false,
+        "loc": 188,
+        "bytes": 6348,
+        "est_tokens": 1879,
+        "detail": "nums=True([25.0, 5050.0, 610.0, 2000.0, 2.0]) stl_wt=False(tris=1376,B=104,NM=24)",
+        "meta": {
+          "nums_ok": true,
+          "wt_ok": false,
+          "tris": 1376
+        }
+      },
+      "js": {
+        "pass": false,
+        "loc": 0,
+        "bytes": 0,
+        "est_tokens": 0,
+        "detail": "missing block (finish=length)"
+      },
+      "rust": {
+        "pass": false,
+        "loc": 0,
+        "bytes": 0,
+        "est_tokens": 0,
+        "detail": "missing block (finish=length)"
+      }
+    }
+  },
+  {
+    "model": "qwen/qwen-2.5-coder-32b-instruct",
+    "api_ms": 49594.7,
+    "finish_reason": "stop",
+    "usage": {
+      "prompt_tokens": 929,
+      "completion_tokens": 2113,
+      "total_tokens": 3042,
+      "cost": 0.00272614,
+      "is_byok": false,
+      "prompt_tokens_details": {
+        "cached_tokens": 0,
+        "cache_write_tokens": 0,
+        "audio_tokens": 0,
+        "video_tokens": 0
+      },
+      "cost_details": {
+        "upstream_inference_cost": 0.00272614,
+        "upstream_inference_prompt_cost": 0.00061314,
+        "upstream_inference_completions_cost": 0.002113
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0,
+        "image_tokens": 0,
+        "audio_tokens": 0
+      }
+    },
+    "langs": {
+      "aleph": {
+        "pass": false,
+        "loc": 34,
+        "bytes": 1175,
+        "est_tokens": 453,
+        "detail": "error: [ERR E104] 6:1: unexpected top-level token Ident(\"main\")",
+        "meta": {}
+      },
+      "python": {
+        "pass": false,
+        "loc": 64,
+        "bytes": 1397,
+        "est_tokens": 442,
+        "detail": "nums=True([25.0, 5050.0, 610.0, 2000.0, 2.0]) stl_wt=False(tris=0,B=-1,NM=-1)",
+        "meta": {
+          "nums_ok": true,
+          "wt_ok": false,
+          "tris": 0
+        }
+      },
+      "js": {
+        "pass": false,
+        "loc": 72,
+        "bytes": 1588,
+        "est_tokens": 555,
+        "detail": "nums=True([25.0, 5050.0, 610.0, 2000.0, 2.0]) stl_wt=False(tris=0,B=-1,NM=-1)",
+        "meta": {
+          "nums_ok": true,
+          "wt_ok": false,
+          "tris": 0
+        }
+      },
+      "rust": {
+        "pass": false,
+        "loc": 81,
+        "bytes": 1918,
+        "est_tokens": 665,
+        "detail": "error[E0428]: the name `main` is defined multiple times",
+        "meta": {}
+      }
+    }
+  },
+  {
+    "model": "qwen/qwen4-35b-a3b",
+    "api_ms": 17907.7,
+    "finish_reason": "length",
+    "usage": {
+      "prompt_tokens": 934,
+      "completion_tokens": 3000,
+      "total_tokens": 3934,
+      "cost": 0.00056802,
+      "is_byok": false,
+      "prompt_tokens_details": {
+        "cached_tokens": 0,
+        "cache_write_tokens": 0,
+        "audio_tokens": 0,
+        "video_tokens": 0
+      },
+      "cost_details": {
+        "upstream_inference_cost": 0.00056802,
+        "upstream_inference_prompt_cost": 2.802e-05,
+        "upstream_inference_completions_cost": 0.00054
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 3000,
+        "image_tokens": 0,
+        "audio_tokens": 0
+      }
+    },
+    "langs": {
+      "aleph": {
+        "pass": false,
+        "loc": 0,
+        "bytes": 0,
+        "est_tokens": 0,
+        "detail": "missing block (finish=length)"
+      },
+      "python": {
+        "pass": false,
+        "loc": 0,
+        "bytes": 0,
+        "est_tokens": 0,
+        "detail": "missing block (finish=length)"
+      },
+      "js": {
+        "pass": false,
+        "loc": 0,
+        "bytes": 0,
+        "est_tokens": 0,
+        "detail": "missing block (finish=length)"
+      },
+      "rust": {
+        "pass": false,
+        "loc": 0,
+        "bytes": 0,
+        "est_tokens": 0,
+        "detail": "missing block (finish=length)"
+      }
+    }
+  },
+  {
+    "model": "qwen/qwen3.7-flash",
+    "api_ms": 32567.6,
+    "finish_reason": "length",
+    "usage": {
+      "prompt_tokens": 921,
+      "completion_tokens": 3000,
+      "total_tokens": 3921,
+      "cost": 0.00041763,
+      "is_byok": false,
+      "prompt_tokens_details": {
+        "cached_tokens": 0,
+        "cache_write_tokens": 0,
+        "audio_tokens": 0,
+        "video_tokens": 0
+      },
+      "cost_details": {
+        "upstream_inference_cost": 0.00041763,
+        "upstream_inference_prompt_cost": 2.763e-05,
+        "upstream_inference_completions_cost": 0.00039
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 3000,
+        "image_tokens": 0,
+        "audio_tokens": 0
+      }
+    },
+    "langs": {
+      "aleph": {
+        "pass": false,
+        "loc": 0,
+        "bytes": 0,
+        "est_tokens": 0,
+        "detail": "missing block (finish=length)"
+      },
+      "python": {
+        "pass": false,
+        "loc": 0,
+        "bytes": 0,
+        "est_tokens": 0,
+        "detail": "missing block (finish=length)"
+      },
+      "js": {
+        "pass": false,
+        "loc": 0,
+        "bytes": 0,
+        "est_tokens": 0,
+        "detail": "missing block (finish=length)"
+      },
+      "rust": {
+        "pass": false,
+        "loc": 0,
+        "bytes": 0,
+        "est_tokens": 0,
+        "detail": "missing block (finish=length)"
+      }
+    }
+  },
+  {
+    "model": "qwen/qwen3.5-9b",
+    "api_ms": 3950.1,
+    "finish_reason": "length",
+    "usage": {
+      "prompt_tokens": 923,
+      "completion_tokens": 3000,
+      "total_tokens": 3923,
+      "cost": 0.000453455,
+      "is_byok": false,
+      "prompt_tokens_details": {
+        "cached_tokens": 0,
+        "cache_write_tokens": 0,
+        "audio_tokens": 0,
+        "video_tokens": 0
+      },
+      "cost_details": {
+        "upstream_inference_cost": 0.000453455,
+        "upstream_inference_prompt_cost": 7.8455e-05,
+        "upstream_inference_completions_cost": 0.000375
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0,
+        "image_tokens": 0,
+        "audio_tokens": 0
+      }
+    },
+    "langs": {
+      "aleph": {
+        "pass": false,
+        "loc": 64,
+        "bytes": 1384,
+        "est_tokens": 481,
+        "detail": "error: [ERR E107] 14:14: expected expression, found Comma",
+        "meta": {}
+      },
+      "python": {
+        "pass": false,
+        "loc": 110,
+        "bytes": 3545,
+        "est_tokens": 996,
+        "detail": "nums=True([25.0, 5050.0, 610.0, 2000.0, 2.0]) stl_wt=False(tris=200778,B=152110,NM=74921)",
+        "meta": {
+          "nums_ok": true,
+          "wt_ok": false,
+          "tris": 200778
+        }
+      },
+      "js": {
+        "pass": false,
+        "loc": 0,
+        "bytes": 0,
+        "est_tokens": 0,
+        "detail": "missing block (finish=length)"
+      },
+      "rust": {
+        "pass": false,
+        "loc": 0,
+        "bytes": 0,
+        "est_tokens": 0,
+        "detail": "missing block (finish=length)"
+      }
+    }
+  },
+  {
+    "model": "qwen/qwen3-32b",
+    "api_ms": 25784.6,
+    "finish_reason": "stop",
+    "usage": {
+      "prompt_tokens": 909,
+      "completion_tokens": 2805,
+      "total_tokens": 3714,
+      "cost": 0.000686496,
+      "is_byok": false,
+      "prompt_tokens_details": {
+        "cached_tokens": 0,
+        "cache_write_tokens": 0,
+        "audio_tokens": 0,
+        "video_tokens": 0
+      },
+      "cost_details": {
+        "upstream_inference_cost": 0.000686496,
+        "upstream_inference_prompt_cost": 5.8176e-05,
+        "upstream_inference_completions_cost": 0.00062832
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 830,
+        "image_tokens": 0,
+        "audio_tokens": 0
+      }
+    },
+    "langs": {
+      "aleph": {
+        "pass": false,
+        "loc": 28,
+        "bytes": 1066,
+        "est_tokens": 406,
+        "detail": "error: [ERR E104] 6:1: unexpected top-level token Ident(\"main\")",
+        "meta": {}
+      },
+      "python": {
+        "pass": false,
+        "loc": 61,
+        "bytes": 1490,
+        "est_tokens": 458,
+        "detail": "nums=True([25.0, 5050.0, 610.0, 2000.0, 2.0]) stl_wt=False(tris=100,B=298,NM=0)",
+        "meta": {
+          "nums_ok": true,
+          "wt_ok": false,
+          "tris": 100
+        }
+      },
+      "js": {
+        "pass": false,
+        "loc": 67,
+        "bytes": 1707,
+        "est_tokens": 593,
+        "detail": "nums=True([25.0, 5050.0, 610.0, 2000.0, 2.0]) stl_wt=False(tris=100,B=298,NM=0)",
+        "meta": {
+          "nums_ok": true,
+          "wt_ok": false,
+          "tris": 100
+        }
+      },
+      "rust": {
+        "pass": false,
+        "loc": 73,
+        "bytes": 1886,
+        "est_tokens": 664,
+        "detail": "nums=False([25.0, 5050.0, 987.0, 2000.0, 2.0]) stl_wt=False(tris=100,B=298,NM=0)",
+        "meta": {
+          "nums_ok": false,
+          "wt_ok": false,
+          "tris": 100
+        }
+      }
+    }
+  },
+  {
+    "model": "qwen/qwen3-235b-a22b-2507",
+    "api_ms": 56954.9,
+    "finish_reason": "length",
+    "usage": {
+      "prompt_tokens": 908,
+      "completion_tokens": 3000,
+      "total_tokens": 3908,
+      "cost": 0.00252712,
+      "is_byok": false,
+      "prompt_tokens_details": {
+        "cached_tokens": 0,
+        "cache_write_tokens": 0,
+        "audio_tokens": 0,
+        "video_tokens": 0
+      },
+      "cost_details": {
+        "upstream_inference_cost": 0.00252712,
+        "upstream_inference_prompt_cost": 0.00012712,
+        "upstream_inference_completions_cost": 0.0024
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0,
+        "image_tokens": 0,
+        "audio_tokens": 0
+      }
+    },
+    "langs": {
+      "aleph": {
+        "pass": false,
+        "loc": 42,
+        "bytes": 1178,
+        "est_tokens": 433,
+        "detail": "error: [ERR E101] 40:27: expected ')', found Ident(\"kg\")",
+        "meta": {}
+      },
+      "python": {
+        "pass": false,
+        "loc": 118,
+        "bytes": 3670,
+        "est_tokens": 1155,
+        "detail": "nums=True([25.0, 5050.0, 610.0, 2000.0, 2.0]) stl_wt=False(tris=216,B=72,NM=0)",
+        "meta": {
+          "nums_ok": true,
+          "wt_ok": false,
+          "tris": 216
+        }
+      },
+      "js": {
+        "pass": false,
+        "loc": 148,
+        "bytes": 4217,
+        "est_tokens": 1379,
+        "detail": "nums=True([25.0, 5050.0, 610.0, 2000.0, 2.0]) stl_wt=False(tris=216,B=72,NM=0)",
+        "meta": {
+          "nums_ok": true,
+          "wt_ok": false,
+          "tris": 216
+        }
+      },
+      "rust": {
+        "pass": false,
+        "loc": 0,
+        "bytes": 0,
+        "est_tokens": 0,
+        "detail": "missing block (finish=length)"
+      }
+    }
+  },
+  {
+    "model": "deepseek/deepseek-v4.1-flash-1214",
+    "api_ms": 11793.2,
+    "finish_reason": "length",
+    "usage": {
+      "prompt_tokens": 869,
+      "completion_tokens": 3000,
+      "total_tokens": 3869,
+      "cost": 0.00078166,
+      "is_byok": false,
+      "prompt_tokens_details": {
+        "cached_tokens": 0,
+        "cache_write_tokens": 0,
+        "audio_tokens": 0,
+        "video_tokens": 0
+      },
+      "cost_details": {
+        "upstream_inference_cost": 0.00078166,
+        "upstream_inference_prompt_cost": 0.00012166,
+        "upstream_inference_completions_cost": 0.00066
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 3000,
+        "image_tokens": 0,
+        "audio_tokens": 0
+      }
+    },
+    "langs": {
+      "aleph": {
+        "pass": false,
+        "loc": 0,
+        "bytes": 0,
+        "est_tokens": 0,
+        "detail": "missing block (finish=length)"
+      },
+      "python": {
+        "pass": false,
+        "loc": 0,
+        "bytes": 0,
+        "est_tokens": 0,
+        "detail": "missing block (finish=length)"
+      },
+      "js": {
+        "pass": false,
+        "loc": 0,
+        "bytes": 0,
+        "est_tokens": 0,
+        "detail": "missing block (finish=length)"
+      },
+      "rust": {
+        "pass": false,
+        "loc": 0,
+        "bytes": 0,
+        "est_tokens": 0,
+        "detail": "missing block (finish=length)"
+      }
+    }
+  },
+  {
+    "model": "deepseek/deepseek-v4-flash",
+    "api_ms": 27862.8,
+    "finish_reason": "length",
+    "usage": {
+      "prompt_tokens": 961,
+      "completion_tokens": 3000,
+      "total_tokens": 3961,
+      "cost": 0.00048727,
+      "is_byok": false,
+      "prompt_tokens_details": {
+        "cached_tokens": 0,
+        "cache_write_tokens": 0,
+        "audio_tokens": 0,
+        "video_tokens": 0
+      },
+      "cost_details": {
+        "upstream_inference_cost": 0.00048727,
+        "upstream_inference_prompt_cost": 6.727e-05,
+        "upstream_inference_completions_cost": 0.00042
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 3000,
+        "image_tokens": 0,
+        "audio_tokens": 0
+      }
+    },
+    "langs": {
+      "aleph": {
+        "pass": false,
+        "loc": 0,
+        "bytes": 0,
+        "est_tokens": 0,
+        "detail": "missing block (finish=length)"
+      },
+      "python": {
+        "pass": false,
+        "loc": 0,
+        "bytes": 0,
+        "est_tokens": 0,
+        "detail": "missing block (finish=length)"
+      },
+      "js": {
+        "pass": false,
+        "loc": 0,
+        "bytes": 0,
+        "est_tokens": 0,
+        "detail": "missing block (finish=length)"
+      },
+      "rust": {
+        "pass": false,
+        "loc": 0,
+        "bytes": 0,
+        "est_tokens": 0,
+        "detail": "missing block (finish=length)"
+      }
+    }
+  },
+  {
+    "model": "deepseek/deepseek-v4-pro",
+    "api_ms": 33480.7,
+    "finish_reason": "length",
+    "usage": {
+      "prompt_tokens": 869,
+      "completion_tokens": 3000,
+      "total_tokens": 3869,
+      "cost": 0.01071564,
+      "is_byok": false,
+      "prompt_tokens_details": {
+        "cached_tokens": 0,
+        "cache_write_tokens": 0,
+        "audio_tokens": 0,
+        "video_tokens": 0
+      },
+      "cost_details": {
+        "upstream_inference_cost": 0.01071564,
+        "upstream_inference_prompt_cost": 0.00135564,
+        "upstream_inference_completions_cost": 0.00936
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 3000,
+        "image_tokens": 0,
+        "audio_tokens": 0
+      }
+    },
+    "langs": {
+      "aleph": {
+        "pass": false,
+        "loc": 0,
+        "bytes": 0,
+        "est_tokens": 0,
+        "detail": "missing block (finish=length)"
+      },
+      "python": {
+        "pass": false,
+        "loc": 0,
+        "bytes": 0,
+        "est_tokens": 0,
+        "detail": "missing block (finish=length)"
+      },
+      "js": {
+        "pass": false,
+        "loc": 0,
+        "bytes": 0,
+        "est_tokens": 0,
+        "detail": "missing block (finish=length)"
+      },
+      "rust": {
+        "pass": false,
+        "loc": 0,
+        "bytes": 0,
+        "est_tokens": 0,
+        "detail": "missing block (finish=length)"
+      }
+    }
+  },
+  {
+    "model": "deepseek/deepseek-v3.2",
+    "api_ms": 81626.3,
+    "finish_reason": "length",
+    "usage": {
+      "prompt_tokens": 869,
+      "completion_tokens": 3000,
+      "total_tokens": 3869,
+      "cost": 0.00136594,
+      "is_byok": false,
+      "prompt_tokens_details": {
+        "cached_tokens": 0,
+        "cache_write_tokens": 0,
+        "audio_tokens": 0,
+        "video_tokens": 0
+      },
+      "cost_details": {
+        "upstream_inference_cost": 0.00136594,
+        "upstream_inference_prompt_cost": 0.00022594,
+        "upstream_inference_completions_cost": 0.00114
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0,
+        "image_tokens": 0,
+        "audio_tokens": 0
+      }
+    },
+    "langs": {
+      "aleph": {
+        "pass": false,
+        "loc": 61,
+        "bytes": 1269,
+        "est_tokens": 445,
+        "detail": "error: [ERR E101] 21:77: expected '{', found Ident(\"J\")",
+        "meta": {}
+      },
+      "python": {
+        "pass": false,
+        "loc": 173,
+        "bytes": 5109,
+        "est_tokens": 1590,
+        "detail": "NameError: name 'balance' is not defined. Did you mean: 'self.balance'?",
+        "meta": {}
+      },
+      "js": {
+        "pass": false,
+        "loc": 0,
+        "bytes": 0,
+        "est_tokens": 0,
+        "detail": "missing block (finish=length)"
+      },
+      "rust": {
+        "pass": false,
+        "loc": 0,
+        "bytes": 0,
+        "est_tokens": 0,
+        "detail": "missing block (finish=length)"
+      }
+    }
+  },
+  {
+    "model": "meta-llama/llama-4-maverick",
+    "api_ms": 30300.5,
+    "finish_reason": "length",
+    "usage": {
+      "prompt_tokens": 840,
+      "completion_tokens": 3000,
+      "total_tokens": 3840,
+      "cost": 0.003294,
+      "is_byok": false,
+      "prompt_tokens_details": {
+        "cached_tokens": 0,
+        "cache_write_tokens": 0,
+        "audio_tokens": 0,
+        "video_tokens": 0
+      },
+      "cost_details": {
+        "upstream_inference_cost": 0.003294,
+        "upstream_inference_prompt_cost": 0.000294,
+        "upstream_inference_completions_cost": 0.003
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0,
+        "image_tokens": 0,
+        "audio_tokens": 0
+      }
+    },
+    "langs": {
+      "aleph": {
+        "pass": false,
+        "loc": 50,
+        "bytes": 1271,
+        "est_tokens": 465,
+        "detail": "error: [ERR E101] 10:59: expected '{', found Ident(\"joule\")",
+        "meta": {}
+      },
+      "python": {
+        "pass": false,
+        "loc": 117,
+        "bytes": 2979,
+        "est_tokens": 959,
+        "detail": "nums=True([25.0, 5050.0, 610.0, 2000.0, 2.0]) stl_wt=False(tris=1000,B=40,NM=480)",
+        "meta": {
+          "nums_ok": true,
+          "wt_ok": false,
+          "tris": 1000
+        }
+      },
+      "js": {
+        "pass": false,
+        "loc": 136,
+        "bytes": 3480,
+        "est_tokens": 1217,
+        "detail": "nums=True([25.0, 5050.0, 610.0, 2000.0, 2.0]) stl_wt=False(tris=1000,B=40,NM=480)",
+        "meta": {
+          "nums_ok": true,
+          "wt_ok": false,
+          "tris": 1000
+        }
+      },
+      "rust": {
+        "pass": false,
+        "loc": 0,
+        "bytes": 0,
+        "est_tokens": 0,
+        "detail": "missing block (finish=length)"
+      }
+    }
+  },
+  {
+    "model": "meta-llama/llama-4-scout",
+    "api_ms": 24929.7,
+    "finish_reason": "stop",
+    "usage": {
+      "prompt_tokens": 840,
+      "completion_tokens": 2220,
+      "total_tokens": 3060,
+      "cost": 0.00075,
+      "is_byok": false,
+      "prompt_tokens_details": {
+        "cached_tokens": 0,
+        "cache_write_tokens": 0,
+        "audio_tokens": 0,
+        "video_tokens": 0
+      },
+      "cost_details": {
+        "upstream_inference_cost": 0.00075,
+        "upstream_inference_prompt_cost": 8.4e-05,
+        "upstream_inference_completions_cost": 0.000666
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0,
+        "image_tokens": 0,
+        "audio_tokens": 0
+      }
+    },
+    "langs": {
+      "aleph": {
+        "pass": false,
+        "loc": 45,
+        "bytes": 1156,
+        "est_tokens": 452,
+        "detail": "error: [ERR E005] 12:10: unexpected character '?'",
+        "meta": {}
+      },
+      "python": {
+        "pass": false,
+        "loc": 73,
+        "bytes": 1662,
+        "est_tokens": 517,
+        "detail": "nums=True([25.0, 5050.0, 610.0, 2000.0, 2.0]) stl_wt=False(tris=12,B=36,NM=0)",
+        "meta": {
+          "nums_ok": true,
+          "wt_ok": false,
+          "tris": 12
+        }
+      },
+      "js": {
+        "pass": false,
+        "loc": 84,
+        "bytes": 1854,
+        "est_tokens": 640,
+        "detail": "nums=True([25.0, 5050.0, 610.0, 2000.0, 2.0]) stl_wt=False(tris=12,B=36,NM=0)",
+        "meta": {
+          "nums_ok": true,
+          "wt_ok": false,
+          "tris": 12
+        }
+      },
+      "rust": {
+        "pass": false,
+        "loc": 91,
+        "bytes": 2027,
+        "est_tokens": 720,
+        "detail": "nums=True([25.0, 5050.0, 610.0, 2000.0, 2.0]) stl_wt=False(tris=12,B=36,NM=0)",
+        "meta": {
+          "nums_ok": true,
+          "wt_ok": false,
+          "tris": 12
+        }
+      }
+    }
+  },
+  {
+    "model": "meta-llama/llama-3.3-70b-instruct",
+    "api_ms": 30832.7,
+    "finish_reason": "length",
+    "usage": {
+      "prompt_tokens": 856,
+      "completion_tokens": 3000,
+      "total_tokens": 3856,
+      "cost": 0.00168832,
+      "is_byok": false,
+      "prompt_tokens_details": {
+        "cached_tokens": 0,
+        "cache_write_tokens": 0,
+        "audio_tokens": 0,
+        "video_tokens": 0
+      },
+      "cost_details": {
+        "upstream_inference_cost": 0.00168832,
+        "upstream_inference_prompt_cost": 0.00018832,
+        "upstream_inference_completions_cost": 0.0015
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0,
+        "image_tokens": 0,
+        "audio_tokens": 0
+      }
+    },
+    "langs": {
+      "aleph": {
+        "pass": false,
+        "loc": 48,
+        "bytes": 1277,
+        "est_tokens": 467,
+        "detail": "[REFUTED ] postcondition safe_div (CounterexampleProbe) 1:69 \u2014 counterexample found: (a = -5.0000, b",
+        "meta": {}
+      },
+      "python": {
+        "pass": false,
+        "loc": 88,
+        "bytes": 2257,
+        "est_tokens": 733,
+        "detail": "IndexError: list index out of range",
+        "meta": {}
+      },
+      "js": {
+        "pass": false,
+        "loc": 113,
+        "bytes": 2787,
+        "est_tokens": 966,
+        "detail": "/tmp/tmpr0clxl7p/s.js:93",
+        "meta": {}
+      },
+      "rust": {
+        "pass": false,
+        "loc": 0,
+        "bytes": 0,
+        "est_tokens": 0,
+        "detail": "missing block (finish=length)"
+      }
+    }
+  },
+  {
+    "model": "meta-llama/llama-3.1-8b-instruct",
+    "api_ms": 3226.8,
+    "finish_reason": "stop",
+    "usage": {
+      "prompt_tokens": 880,
+      "completion_tokens": 2823,
+      "total_tokens": 3703,
+      "cost": 0.00026984,
+      "is_byok": false,
+      "prompt_tokens_details": {
+        "cached_tokens": 0,
+        "cache_write_tokens": 0,
+        "audio_tokens": 0,
+        "video_tokens": 0
+      },
+      "cost_details": {
+        "upstream_inference_cost": 0.00026984,
+        "upstream_inference_prompt_cost": 4.4e-05,
+        "upstream_inference_completions_cost": 0.00022584
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0,
+        "image_tokens": 0,
+        "audio_tokens": 0
+      }
+    },
+    "langs": {
+      "aleph": {
+        "pass": false,
+        "loc": 71,
+        "bytes": 1598,
+        "est_tokens": 521,
+        "detail": "[REFUTED ] postcondition kinetic_energy (CounterexampleProbe) 28:64 \u2014 counterexample found: (m = -5.",
+        "meta": {}
+      },
+      "python": {
+        "pass": false,
+        "loc": 88,
+        "bytes": 1984,
+        "est_tokens": 634,
+        "detail": "nums=False([]) stl_wt=False(tris=0,B=-1,NM=-1)",
+        "meta": {
+          "nums_ok": false,
+          "wt_ok": false,
+          "tris": 0
+        }
+      },
+      "js": {
+        "pass": false,
+        "loc": 107,
+        "bytes": 2373,
+        "est_tokens": 836,
+        "detail": "nums=False([]) stl_wt=False(tris=0,B=-1,NM=-1)",
+        "meta": {
+          "nums_ok": false,
+          "wt_ok": false,
+          "tris": 0
+        }
+      },
+      "rust": {
+        "pass": false,
+        "loc": 115,
+        "bytes": 2557,
+        "est_tokens": 912,
+        "detail": "error[E0428]: the name `main` is defined multiple times",
+        "meta": {}
+      }
+    }
+  },
+  {
+    "model": "mistralai/codestral-2508",
+    "api_ms": 11362.7,
+    "finish_reason": "stop",
+    "usage": {
+      "prompt_tokens": 922,
+      "completion_tokens": 2429,
+      "total_tokens": 3351,
+      "cost": 0.0024627,
+      "is_byok": false,
+      "prompt_tokens_details": {
+        "cached_tokens": 0,
+        "cache_write_tokens": 0,
+        "audio_tokens": 0,
+        "video_tokens": 0
+      },
+      "cost_details": {
+        "upstream_inference_cost": 0.0024627,
+        "upstream_inference_prompt_cost": 0.0002766,
+        "upstream_inference_completions_cost": 0.0021861
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0,
+        "image_tokens": 0,
+        "audio_tokens": 0
+      }
+    },
+    "langs": {
+      "aleph": {
+        "pass": false,
+        "loc": 43,
+        "bytes": 1276,
+        "est_tokens": 479,
+        "detail": "error: [ERR E107] 3:25: expected expression, found RBracket",
+        "meta": {}
+      },
+      "python": {
+        "pass": false,
+        "loc": 62,
+        "bytes": 1753,
+        "est_tokens": 549,
+        "detail": "nums=True([25.0, 5050.0, 610.0, 2000.0, 2.0]) stl_wt=False(tris=100,B=300,NM=0)",
+        "meta": {
+          "nums_ok": true,
+          "wt_ok": false,
+          "tris": 100
+        }
+      },
+      "js": {
+        "pass": false,
+        "loc": 71,
+        "bytes": 1754,
+        "est_tokens": 614,
+        "detail": "nums=True([25.0, 5050.0, 610.0, 2000.0, 2.0]) stl_wt=False(tris=100,B=300,NM=0)",
+        "meta": {
+          "nums_ok": true,
+          "wt_ok": false,
+          "tris": 100
+        }
+      },
+      "rust": {
+        "pass": false,
+        "loc": 86,
+        "bytes": 2047,
+        "est_tokens": 689,
+        "detail": "error[E0689]: can't call method `sin` on ambiguous numeric type `{float}`",
+        "meta": {}
+      }
+    }
+  },
+  {
+    "model": "mistralai/mistral-small-24b-instruct-2501",
+    "error": "HTTP 429: {\"error\":{\"message\":\"Provider returned error\",\"code\":429,\"metadata\":{\"raw\":\"mistralai/mistral-small-24b-instruct-2501 is temporarily rate-limited upstream. Please retry shortly, or add your own provider key to use your own limits: https://o"
+  },
+  {
+    "model": "mistralai/mistral-nemo",
+    "api_ms": 27270.4,
+    "finish_reason": "stop",
+    "usage": {
+      "prompt_tokens": 922,
+      "completion_tokens": 1915,
+      "total_tokens": 2837,
+      "cost": 8.511e-05,
+      "is_byok": false,
+      "prompt_tokens_details": {
+        "cached_tokens": 0,
+        "cache_write_tokens": 0,
+        "audio_tokens": 0,
+        "video_tokens": 0
+      },
+      "cost_details": {
+        "upstream_inference_cost": 8.511e-05,
+        "upstream_inference_prompt_cost": 2.766e-05,
+        "upstream_inference_completions_cost": 5.745e-05
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0,
+        "image_tokens": 0,
+        "audio_tokens": 0
+      }
+    },
+    "langs": {
+      "aleph": {
+        "pass": false,
+        "loc": 24,
+        "bytes": 1078,
+        "est_tokens": 461,
+        "detail": "error: [ERR E101] 3:46: expected '{', found Ident(\"then\")",
+        "meta": {}
+      },
+      "python": {
+        "pass": false,
+        "loc": 56,
+        "bytes": 1129,
+        "est_tokens": 392,
+        "detail": "NameError: name 'x' is not defined",
+        "meta": {}
+      },
+      "js": {
+        "pass": false,
+        "loc": 61,
+        "bytes": 1149,
+        "est_tokens": 458,
+        "detail": "/tmp/tmpam1bdlf4/s.js:33",
+        "meta": {}
+      },
+      "rust": {
+        "pass": false,
+        "loc": 79,
+        "bytes": 1505,
+        "est_tokens": 525,
+        "detail": "error[E0425]: cannot find value `x` in this scope",
+        "meta": {}
+      }
+    }
+  },
+  {
+    "model": "google/gemma-4-31b-it:free",
+    "error": "HTTP 429: {\"error\":{\"message\":\"Provider returned error\",\"code\":429,\"metadata\":{\"raw\":\"google/gemma-4-31b-it:free is temporarily rate-limited upstream. Please retry shortly, or add your own provider key to use your own limits: https://openrouter.ai/wo"
+  },
+  {
+    "model": "google/gemma-4-26b-a4b-it:free",
+    "error": "HTTP 429: {\"error\":{\"message\":\"Provider returned error\",\"code\":429,\"metadata\":{\"raw\":\"google/gemma-4-26b-a4b-it:free is temporarily rate-limited upstream. Please retry shortly, or add your own provider key to use your own limits: https://openrouter.a"
+  },
+  {
+    "model": "google/gemma-3-27b-it",
+    "api_ms": 127695.3,
+    "finish_reason": "stop",
+    "usage": {
+      "prompt_tokens": 940,
+      "completion_tokens": 2637,
+      "total_tokens": 3577,
+      "cost": 0.000397696,
+      "is_byok": false,
+      "prompt_tokens_details": {
+        "cached_tokens": 0,
+        "cache_write_tokens": 0,
+        "audio_tokens": 0,
+        "video_tokens": 0
+      },
+      "cost_details": {
+        "upstream_inference_cost": 0.000397696,
+        "upstream_inference_prompt_cost": 6.016e-05,
+        "upstream_inference_completions_cost": 0.000337536
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0,
+        "image_tokens": 0,
+        "audio_tokens": 0
+      }
+    },
+    "langs": {
+      "aleph": {
+        "pass": false,
+        "loc": 25,
+        "bytes": 1126,
+        "est_tokens": 466,
+        "detail": "error: [ERR E104] 15:5: unexpected top-level token Ident(\"safe_div\")",
+        "meta": {}
+      },
+      "python": {
+        "pass": false,
+        "loc": 70,
+        "bytes": 1453,
+        "est_tokens": 481,
+        "detail": "nums=True([25.0, 5050.0, 610.0, 2000.0, 2.0]) stl_wt=False(tris=2,B=4,NM=0)",
+        "meta": {
+          "nums_ok": true,
+          "wt_ok": false,
+          "tris": 2
+        }
+      },
+      "js": {
+        "pass": false,
+        "loc": 78,
+        "bytes": 1582,
+        "est_tokens": 624,
+        "detail": "nums=True([25.0, 5050.0, 610.0, 2000.0, 2.0]) stl_wt=False(tris=2,B=4,NM=0)",
+        "meta": {
+          "nums_ok": true,
+          "wt_ok": false,
+          "tris": 2
+        }
+      },
+      "rust": {
+        "pass": false,
+        "loc": 68,
+        "bytes": 1868,
+        "est_tokens": 643,
+        "detail": "error[E0061]: this function takes 2 arguments but 3 arguments were supplied",
+        "meta": {}
+      }
+    }
+  },
+  {
+    "model": "microsoft/phi-4",
+    "api_ms": 18910.1,
+    "finish_reason": "stop",
+    "usage": {
+      "prompt_tokens": 852,
+      "completion_tokens": 2137,
+      "total_tokens": 2989,
+      "cost": 0.00035882,
+      "is_byok": false,
+      "prompt_tokens_details": {
+        "cached_tokens": 0,
+        "cache_write_tokens": 0,
+        "audio_tokens": 0,
+        "video_tokens": 0
+      },
+      "cost_details": {
+        "upstream_inference_cost": 0.00035882,
+        "upstream_inference_prompt_cost": 5.964e-05,
+        "upstream_inference_completions_cost": 0.00029918
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0,
+        "image_tokens": 0,
+        "audio_tokens": 0
+      }
+    },
+    "langs": {
+      "aleph": {
+        "pass": false,
+        "loc": 61,
+        "bytes": 1290,
+        "est_tokens": 474,
+        "detail": "error: [ERR E101] 1:48: expected ')', found LBrace",
+        "meta": {}
+      },
+      "python": {
+        "pass": false,
+        "loc": 63,
+        "bytes": 1577,
+        "est_tokens": 498,
+        "detail": "nums=True([25.0, 5050.0, 610.0, 2000.0, 2.0]) stl_wt=False(tris=100,B=0,NM=3)",
+        "meta": {
+          "nums_ok": true,
+          "wt_ok": false,
+          "tris": 100
+        }
+      },
+      "js": {
+        "pass": false,
+        "loc": 75,
+        "bytes": 1838,
+        "est_tokens": 645,
+        "detail": "/tmp/tmplk0x2g3m/s.js:32",
+        "meta": {}
+      },
+      "rust": {
+        "pass": false,
+        "loc": 86,
+        "bytes": 1954,
+        "est_tokens": 676,
+        "detail": "error[E0428]: the name `main` is defined multiple times",
+        "meta": {}
+      }
+    }
+  },
+  {
+    "model": "nvidia/nemotron-3-ultra-550b-a55b:free",
+    "error": "HTTP 404: {\"error\":{\"message\":\"Provider returned error\",\"code\":404,\"metadata\":{\"raw\":\"{\\\"status\\\":404,\\\"title\\\":\\\"Not Found\\\",\\\"detail\\\":\\\"Function '8c5526a6-7ce6-4d65-b5d6-62c72144cf15': Not found for account 'sxpm0VR-knE2_K2__i14ZbzmXEludXpJbFGRvrv"
+  },
+  {
+    "model": "nvidia/nemotron-3.5-lightning:free",
+    "api_ms": 67302.8,
+    "finish_reason": "length",
+    "usage": {
+      "prompt_tokens": 935,
+      "completion_tokens": 3000,
+      "total_tokens": 3935,
+      "cost": 0,
+      "is_byok": false,
+      "prompt_tokens_details": {
+        "cached_tokens": 0,
+        "cache_write_tokens": 0,
+        "audio_tokens": 0,
+        "video_tokens": 0
+      },
+      "cost_details": {
+        "upstream_inference_cost": 0,
+        "upstream_inference_prompt_cost": 0,
+        "upstream_inference_completions_cost": 0
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 3000,
+        "image_tokens": 0,
+        "audio_tokens": 0
+      }
+    },
+    "langs": {
+      "aleph": {
+        "pass": false,
+        "loc": 0,
+        "bytes": 0,
+        "est_tokens": 0,
+        "detail": "missing block (finish=length)"
+      },
+      "python": {
+        "pass": false,
+        "loc": 0,
+        "bytes": 0,
+        "est_tokens": 0,
+        "detail": "missing block (finish=length)"
+      },
+      "js": {
+        "pass": false,
+        "loc": 0,
+        "bytes": 0,
+        "est_tokens": 0,
+        "detail": "missing block (finish=length)"
+      },
+      "rust": {
+        "pass": false,
+        "loc": 0,
+        "bytes": 0,
+        "est_tokens": 0,
+        "detail": "missing block (finish=length)"
+      }
+    }
+  },
+  {
+    "model": "z-ai/glm-5.3:free",
+    "error": "HTTP 429: {\"error\":{\"message\":\"Provider returned error\",\"code\":429,\"metadata\":{\"raw\":\"z-ai/glm-5.3:free is temporarily rate-limited upstream. Please retry shortly, or add your own provider key to use your own limits: https://openrouter.ai/workspaces/"
+  },
+  {
+    "model": "minimax/minimax-m3.1-flash",
+    "api_ms": 8776.1,
+    "finish_reason": "length",
+    "usage": {
+      "prompt_tokens": 1041,
+      "completion_tokens": 3000,
+      "total_tokens": 4041,
+      "cost": 0.0012602655,
+      "is_byok": false,
+      "prompt_tokens_details": {
+        "cached_tokens": 128,
+        "cache_write_tokens": 0,
+        "audio_tokens": 0,
+        "video_tokens": 0
+      },
+      "cost_details": {
+        "upstream_inference_cost": 0.0012602655,
+        "upstream_inference_prompt_cost": 9.02655e-05,
+        "upstream_inference_completions_cost": 0.00117
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 2999,
+        "image_tokens": 0,
+        "audio_tokens": 0
+      }
+    },
+    "langs": {
+      "aleph": {
+        "pass": false,
+        "loc": 0,
+        "bytes": 0,
+        "est_tokens": 0,
+        "detail": "missing block (finish=length)"
+      },
+      "python": {
+        "pass": false,
+        "loc": 0,
+        "bytes": 0,
+        "est_tokens": 0,
+        "detail": "missing block (finish=length)"
+      },
+      "js": {
+        "pass": false,
+        "loc": 0,
+        "bytes": 0,
+        "est_tokens": 0,
+        "detail": "missing block (finish=length)"
+      },
+      "rust": {
+        "pass": false,
+        "loc": 0,
+        "bytes": 0,
+        "est_tokens": 0,
+        "detail": "missing block (finish=length)"
+      }
+    }
+  },
+  {
+    "model": "ibm-granite/granite-4.2-8b",
+    "api_ms": 27707.1,
+    "finish_reason": "length",
+    "usage": {
+      "prompt_tokens": 920,
+      "completion_tokens": 3000,
+      "total_tokens": 3920,
+      "cost": 0.0005052,
+      "is_byok": false,
+      "prompt_tokens_details": {
+        "cached_tokens": 0,
+        "cache_write_tokens": 0,
+        "audio_tokens": 0,
+        "video_tokens": 0
+      },
+      "cost_details": {
+        "upstream_inference_cost": 0.0005052,
+        "upstream_inference_prompt_cost": 5.52e-05,
+        "upstream_inference_completions_cost": 0.00045
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 3000,
+        "image_tokens": 0,
+        "audio_tokens": 0
+      }
+    },
+    "langs": {
+      "aleph": {
+        "pass": false,
+        "loc": 0,
+        "bytes": 0,
+        "est_tokens": 0,
+        "detail": "missing block (finish=length)"
+      },
+      "python": {
+        "pass": false,
+        "loc": 0,
+        "bytes": 0,
+        "est_tokens": 0,
+        "detail": "missing block (finish=length)"
+      },
+      "js": {
+        "pass": false,
+        "loc": 0,
+        "bytes": 0,
+        "est_tokens": 0,
+        "detail": "missing block (finish=length)"
+      },
+      "rust": {
+        "pass": false,
+        "loc": 0,
+        "bytes": 0,
+        "est_tokens": 0,
+        "detail": "missing block (finish=length)"
+      }
+    }
+  },
+  {
+    "model": "moonshotai/kimi-k2.5",
+    "api_ms": 10571.6,
+    "finish_reason": "length",
+    "usage": {
+      "prompt_tokens": 848,
+      "completion_tokens": 3000,
+      "total_tokens": 3848,
+      "cost": 0.0095088,
+      "is_byok": false,
+      "prompt_tokens_details": {
+        "cached_tokens": 0,
+        "cache_write_tokens": 0,
+        "audio_tokens": 0,
+        "video_tokens": 0
+      },
+      "cost_details": {
+        "upstream_inference_cost": 0.0095088,
+        "upstream_inference_prompt_cost": 0.0005088,
+        "upstream_inference_completions_cost": 0.009
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 3000,
+        "image_tokens": 0,
+        "audio_tokens": 0
+      }
+    },
+    "langs": {
+      "aleph": {
+        "pass": false,
+        "loc": 0,
+        "bytes": 0,
+        "est_tokens": 0,
+        "detail": "missing block (finish=length)"
+      },
+      "python": {
+        "pass": false,
+        "loc": 0,
+        "bytes": 0,
+        "est_tokens": 0,
+        "detail": "missing block (finish=length)"
+      },
+      "js": {
+        "pass": false,
+        "loc": 0,
+        "bytes": 0,
+        "est_tokens": 0,
+        "detail": "missing block (finish=length)"
+      },
+      "rust": {
+        "pass": false,
+        "loc": 0,
+        "bytes": 0,
+        "est_tokens": 0,
+        "detail": "missing block (finish=length)"
+      }
+    }
+  }
+]

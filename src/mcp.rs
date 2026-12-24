@@ -1,0 +1,619 @@
+//! Built-in pure-Rust Model Context Protocol (MCP) stdio server (`aleph mcp`).
+//! Compatible with Claude Desktop, Claude Code, Cursor, Windsurf, VS Code Copilot,
+//! Zed, Cline, Continue, Antigravity, LangChain/MCP, and any JSON-RPC 2.0 MCP client.
+
+use crate::ast::{DomainKind, Item};
+use crate::domains;
+use crate::ir;
+use crate::json::{parse_json, Json};
+use crate::logic;
+use crate::math;
+use crate::parser;
+use crate::printer::{estimate_tokens, format_program, pack_ai, unpack_ai};
+use crate::prover::ProofStatus;
+use crate::prune;
+use crate::types;
+use crate::vm;
+use std::env;
+use std::fs;
+use std::io::{self, BufRead, Write};
+use std::path::PathBuf;
+
+pub const SERVER_NAME: &str = "aleph";
+pub const SERVER_VERSION: &str = "0.5.0";
+const SUPPORTED_VERSIONS: &[&str] = &["2025-03-26", "2024-11-05"];
+
+const LANGUAGE_SPEC_URI: &str = "aleph://spec/language";
+const IR1_SPEC_URI: &str = "aleph://spec/ir1";
+const AUDIT_URI: &str = "aleph://audit";
+
+const LANGUAGE_SPEC_TEXT: &str = r#"# ALEPH v0.5.0 Quick Spec for AI Agents
+- Functions: `fn name(x: int[1..100]) -> int pre x > 0 post result >= x { return x }`
+- Types: `int`, `float`, `bool`, `str`, `list[T]`, affine `own`, units (`m`, `s`, `kg`, `rad`, `px`, `norm`, `Hz`, `mps`, `mps2`, `N`, `J`, `kJ`, `W`, `kW`, `Pa`).
+- Refinements: `int[0..100]`, `float[0..]`, `float { m >= 0 } kg`, `float kg { m >= 0 }`.
+- Theorems: `prove id(x: float[-10..10]) { x * x >= 0 }`
+- Control flow: `if c { ... } else { ... }`, `for i in 0..n { ... }`, `for i in 0..=n { ... }`, `while c { ... }`, `mut x = 0`, `x += 1`, `out expr`.
+- Native Math/Logic builtins: `is_prime(n)`, `gcd(a, b)`, `lcm(a, b)`, `mod_pow(b, e, m)`, `totient(n)`, `ncr(n, r)`, `npr(n, r)`, `catalan(n)`, `fib_exact(n)`, `normal_cdf(x, mu, sigma)`, `entropy_bits([...])`, `mat_det2(a, b, c, d)`, `mandelbrot(re, im, max_iter)`, `sha256_hex(s)`, `sat_check(formula)`, `sqrt(x)`, `abs(x)`, `min(...)`, `max(...)`, `clamp(x, lo, hi)`.
+- Sculta-Pipe CAD: `mesh "Part" { strict = true; solid = gridfinity_bin(2, 1, 6) | align_z0() }`
+- Domains: `app`, `web`, `game`, `mesh` (exports `.obj`, `.stl`, `.3mf`, `.step`, `.svg`, `_3d.html`), `video` (`.gif`, `.wav`, `_studio.html`).
+"#;
+
+const IR1_SPEC_TEXT: &str = r#"# ALEPH Universal Shared IR (IR1)
+- Canonical header: `@IR1` followed by deterministic S-expressions:
+  `(alias ...)`, `(glob ...)`, `(fn pub out name params ret pres posts dec deps body)`, `(prove ...)`, `(dom ...)`.
+- `aleph ir` runs constant & ground math folding (`is_prime`, `gcd`, `totient`), Tarjan SCC cycle & Kahn topological analysis, and DPLL propositional SAT checks on preconditions.
+- Use `@ALC1` (`aleph_pack`/`aleph_unpack`) when minimal-token wire compression is desired (~43% smaller bytes on `examples/proofs.al`).
+"#;
+
+pub fn run_stdio_server() -> Result<(), String> {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    for line_res in stdin.lock().lines() {
+        let line = line_res.map_err(|e| format!("stdin read error: {}", e))?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(resp) = handle_jsonrpc_line(trimmed) {
+            writeln!(out, "{}", resp).map_err(|e| format!("stdout write error: {}", e))?;
+            out.flush().map_err(|e| format!("stdout flush error: {}", e))?;
+        }
+    }
+    Ok(())
+}
+
+/// Canonical JSON array of tool definitions (used by `tools/list` and `aleph mcp --tools-json`).
+pub fn tools_list_json() -> Json {
+    let prop_str = |desc: &str| Json::obj(vec![("type", Json::s("string")), ("description", Json::s(desc))]);
+    let prop_arr_str = |desc: &str| {
+        Json::obj(vec![
+            ("type", Json::s("array")),
+            ("items", Json::obj(vec![("type", Json::s("string"))])),
+            ("description", Json::s(desc)),
+        ])
+    };
+    let tool = |name: &str, desc: &str, props: Vec<(&str, Json)>, req: Vec<&str>| {
+        Json::obj(vec![
+            ("name", Json::s(name)),
+            ("description", Json::s(desc)),
+            (
+                "inputSchema",
+                Json::obj(vec![
+                    ("type", Json::s("object")),
+                    ("properties", Json::obj(props)),
+                    ("required", Json::Arr(req.into_iter().map(Json::s).collect())),
+                ]),
+            ),
+        ])
+    };
+
+    Json::Arr(vec![
+        tool(
+            "aleph_check",
+            "Type-check, dimensional-unit-check, and formally verify ALEPH source code using the built-in hyper-math prover.",
+            vec![("code", prop_str("ALEPH (.al) source code to verify."))],
+            vec!["code"],
+        ),
+        tool(
+            "aleph_prove",
+            "Return detailed formal proof certificates (PROVED, REFUTED with counterexample, or UNPROVED) for ALEPH code.",
+            vec![("code", prop_str("ALEPH (.al) source code to verify."))],
+            vec!["code"],
+        ),
+        tool(
+            "aleph_run",
+            "Verify and execute ALEPH code on the built-in bytecode VM (with native Math & Logic builtins). Refuses execution if proofs are refuted or unit errors exist.",
+            vec![("code", prop_str("ALEPH (.al) source code containing fn main()."))],
+            vec!["code"],
+        ),
+        tool(
+            "aleph_distill",
+            "Run semantic necessity analysis (PDG backward slicing, prover branch/guard subsumption, copy propagation, CSE) and return minimal distilled ALEPH code with savings stats.",
+            vec![("code", prop_str("ALEPH (.al) source code to prune and optimize."))],
+            vec!["code"],
+        ),
+        tool(
+            "aleph_ir",
+            "Lower ALEPH source to Universal Shared IR (IR1), fold constants/ground math, detect recursive SCCs & topological order, check precondition SAT, and verify round-trip fidelity.",
+            vec![("code", prop_str("ALEPH (.al) source code."))],
+            vec!["code"],
+        ),
+        tool(
+            "aleph_pack",
+            "Compress ALEPH (.al) source into lossless bijective compact AI wire format (@ALC1).",
+            vec![("code", prop_str("ALEPH (.al) source code."))],
+            vec!["code"],
+        ),
+        tool(
+            "aleph_unpack",
+            "Decode lossless @ALC1 wire format back into canonically formatted human ALEPH (.al) code.",
+            vec![("packed", prop_str("@ALC1 compact wire-format payload."))],
+            vec!["packed"],
+        ),
+        tool(
+            "aleph_math",
+            "Invoke ALEPH's pure-Rust Mathematics Engine directly (ops: prime, factor, gcd, lcm, modpow, totient, fib, ncr, npr, catalan, det2, normal_cdf, entropy, fft, sha256, mandelbrot, list).",
+            vec![
+                ("op", prop_str("Math operation name (e.g. 'prime', 'factor', 'gcd', 'ncr', 'det2', 'fft', 'sha256', 'list').")),
+                ("args", prop_arr_str("String arguments passed to the math operation.")),
+            ],
+            vec!["op"],
+        ),
+        tool(
+            "aleph_logic",
+            "Invoke ALEPH's pure-Rust Logic Engine directly (ops: sat, taut, unsat, models, cnf, list) using Tseitin CNF + DPLL SAT.",
+            vec![
+                ("op", prop_str("Logic operation: 'sat', 'taut', 'unsat', 'models', 'cnf', or 'list'.")),
+                ("formula", prop_str("Propositional formula, e.g. '(a | b) & (!a | c) & (!b | !c)' (optional for 'list').")),
+            ],
+            vec!["op"],
+        ),
+        tool(
+            "aleph_cad_inspect",
+            "Inspect Sculta-Pipe 3D CAD mesh blocks in ALEPH code for watertightness (WT), non-manifold edges (NM), boundary edges (B), Euler characteristic, genus, volume, overhang %, and 256x256 bed fit.",
+            vec![("code", prop_str("ALEPH (.al) source containing one or more `mesh` blocks."))],
+            vec!["code"],
+        ),
+        tool(
+            "aleph_build",
+            "Compile ALEPH domain blocks (app/web HTML, game Canvas HTML, Sculta-Pipe CAD .obj/.stl/.3mf/.step/.svg, video .gif/.wav) into a target directory.",
+            vec![
+                ("code", prop_str("ALEPH (.al) source containing domain blocks.")),
+                ("out_dir", prop_str("Directory path to write generated artifacts.")),
+            ],
+            vec!["code", "out_dir"],
+        ),
+        tool(
+            "aleph_audit",
+            "Report ALEPH binary size vs the 10 MB core target, zero-dependency status, and implemented Math/Logic/IR/Domain modules.",
+            vec![],
+            vec![],
+        ),
+    ])
+}
+
+/// Process a single JSON-RPC 2.0 request/notification line. Returns `None` for notifications.
+pub fn handle_jsonrpc_line(line: &str) -> Option<String> {
+    let req = match parse_json(line) {
+        Ok(v) => v,
+        Err(e) => {
+            return Some(rpc_error(Json::Null, -32700, &format!("Parse error: {}", e)).stringify());
+        }
+    };
+    let id_opt = req.get("id").cloned();
+    let method = match req.get("method").and_then(|v| v.as_str()) {
+        Some(m) => m,
+        None => {
+            let id = id_opt?;
+            return Some(rpc_error(id, -32600, "Invalid Request: missing method").stringify());
+        }
+    };
+    let params = req.get("params").cloned().unwrap_or(Json::Null);
+
+    // Notifications (no id) must never produce a response.
+    let id = id_opt?;
+
+    let resp = match method {
+        "initialize" => {
+            let requested = params.get("protocolVersion").and_then(|v| v.as_str()).unwrap_or("2024-11-05");
+            let chosen = if SUPPORTED_VERSIONS.contains(&requested) { requested } else { "2024-11-05" };
+            rpc_ok(
+                id,
+                Json::obj(vec![
+                    ("protocolVersion", Json::s(chosen)),
+                    (
+                        "capabilities",
+                        Json::obj(vec![
+                            ("tools", Json::obj(vec![])),
+                            ("resources", Json::obj(vec![])),
+                            ("prompts", Json::obj(vec![])),
+                        ]),
+                    ),
+                    ("serverInfo", Json::obj(vec![("name", Json::s(SERVER_NAME)), ("version", Json::s(SERVER_VERSION))])),
+                    (
+                        "instructions",
+                        Json::s("ALEPH v0.5.0 AI-native language, hyper-math prover, pure-Rust Math Engine, Logic/SAT Engine, IR1 optimizer, @ALC1 codec, and Sculta-Pipe CAD toolset (<1 MB core, zero external deps)."),
+                    ),
+                ]),
+            )
+        }
+        "ping" => rpc_ok(id, Json::obj(vec![])),
+        "tools/list" => rpc_ok(id, Json::obj(vec![("tools", tools_list_json())])),
+        "tools/call" => {
+            let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let args = params.get("arguments").cloned().unwrap_or_else(|| Json::obj(vec![]));
+            let (text, is_error) = dispatch_tool(name, &args);
+            rpc_ok(
+                id,
+                Json::obj(vec![
+                    ("content", Json::Arr(vec![Json::obj(vec![("type", Json::s("text")), ("text", Json::s(text))])])),
+                    ("isError", Json::Bool(is_error)),
+                ]),
+            )
+        }
+        "resources/list" => rpc_ok(
+            id,
+            Json::obj(vec![(
+                "resources",
+                Json::Arr(vec![
+                    Json::obj(vec![
+                        ("uri", Json::s(LANGUAGE_SPEC_URI)),
+                        ("name", Json::s("ALEPH Language Spec")),
+                        ("mimeType", Json::s("text/markdown")),
+                    ]),
+                    Json::obj(vec![
+                        ("uri", Json::s(IR1_SPEC_URI)),
+                        ("name", Json::s("ALEPH Universal IR1 Spec")),
+                        ("mimeType", Json::s("text/markdown")),
+                    ]),
+                    Json::obj(vec![
+                        ("uri", Json::s(AUDIT_URI)),
+                        ("name", Json::s("ALEPH Footprint & Module Audit")),
+                        ("mimeType", Json::s("text/plain")),
+                    ]),
+                ]),
+            )]),
+        ),
+        "resources/read" => {
+            let uri = params.get("uri").and_then(|v| v.as_str()).unwrap_or("");
+            let content = match uri {
+                LANGUAGE_SPEC_URI => Some((LANGUAGE_SPEC_TEXT.to_string(), "text/markdown")),
+                IR1_SPEC_URI => Some((IR1_SPEC_TEXT.to_string(), "text/markdown")),
+                AUDIT_URI => Some((audit_text(), "text/plain")),
+                _ => None,
+            };
+            match content {
+                Some((text, mime)) => rpc_ok(
+                    id,
+                    Json::obj(vec![(
+                        "contents",
+                        Json::Arr(vec![Json::obj(vec![
+                            ("uri", Json::s(uri)),
+                            ("mimeType", Json::s(mime)),
+                            ("text", Json::s(text)),
+                        ])]),
+                    )]),
+                ),
+                None => rpc_error(id, -32002, &format!("Resource not found: {}", uri)),
+            }
+        }
+        "prompts/list" => rpc_ok(
+            id,
+            Json::obj(vec![(
+                "prompts",
+                Json::Arr(vec![
+                    Json::obj(vec![
+                        ("name", Json::s("aleph_write_verified")),
+                        ("description", Json::s("Guide an AI agent to write and formally verify an ALEPH program.")),
+                        (
+                            "arguments",
+                            Json::Arr(vec![Json::obj(vec![
+                                ("name", Json::s("task")),
+                                ("description", Json::s("What the ALEPH program should compute or prove.")),
+                                ("required", Json::Bool(true)),
+                            ])]),
+                        ),
+                    ]),
+                    Json::obj(vec![
+                        ("name", Json::s("aleph_cad_design")),
+                        ("description", Json::s("Guide an AI agent to design a watertight Sculta-Pipe 3D CAD part in ALEPH.")),
+                        (
+                            "arguments",
+                            Json::Arr(vec![Json::obj(vec![
+                                ("name", Json::s("part")),
+                                ("description", Json::s("Description of the 3D printable part.")),
+                                ("required", Json::Bool(true)),
+                            ])]),
+                        ),
+                    ]),
+                ]),
+            )]),
+        ),
+        "prompts/get" => {
+            let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let args = params.get("arguments").cloned().unwrap_or_else(|| Json::obj(vec![]));
+            match name {
+                "aleph_write_verified" => {
+                    let task = args.get("task").and_then(|v| v.as_str()).unwrap_or("Write a verified ALEPH program.");
+                    let msg = format!(
+                        "{}\nTask: {}\nAfter writing the code, call `aleph_prove` and `aleph_run` to verify every proof obligation.",
+                        LANGUAGE_SPEC_TEXT, task
+                    );
+                    rpc_ok(
+                        id,
+                        Json::obj(vec![
+                            ("description", Json::s("Verified ALEPH authoring prompt")),
+                            (
+                                "messages",
+                                Json::Arr(vec![Json::obj(vec![
+                                    ("role", Json::s("user")),
+                                    ("content", Json::obj(vec![("type", Json::s("text")), ("text", Json::s(msg))])),
+                                ])]),
+                            ),
+                        ]),
+                    )
+                }
+                "aleph_cad_design" => {
+                    let part = args.get("part").and_then(|v| v.as_str()).unwrap_or("parametric bracket");
+                    let msg = format!(
+                        "Design a watertight Sculta-Pipe CAD `mesh` in ALEPH for: {}.\nUse `strict = true`, pipe transforms (`| align_z0()`), and verify with `aleph_cad_inspect` so WT=ok, NM=0, B=0, and bed=FIT(256x256).\nPrimitives: box(w,d,h), round_box(w,d,h,r), cyl(r,h), sphere(r), hex_prism(r,h), gridfinity_bin(nx,ny,u), gear(teeth,mod,h), cable_clip(...), esp32_case(...).",
+                        part
+                    );
+                    rpc_ok(
+                        id,
+                        Json::obj(vec![
+                            ("description", Json::s("Sculta-Pipe CAD design prompt")),
+                            (
+                                "messages",
+                                Json::Arr(vec![Json::obj(vec![
+                                    ("role", Json::s("user")),
+                                    ("content", Json::obj(vec![("type", Json::s("text")), ("text", Json::s(msg))])),
+                                ])]),
+                            ),
+                        ]),
+                    )
+                }
+                _ => rpc_error(id, -32602, &format!("Unknown prompt: {}", name)),
+            }
+        }
+        other => rpc_error(id, -32601, &format!("Method not found: {}", other)),
+    };
+    Some(resp.stringify())
+}
+
+fn rpc_ok(id: Json, result: Json) -> Json {
+    Json::obj(vec![("jsonrpc", Json::s("2.0")), ("id", id), ("result", result)])
+}
+
+fn rpc_error(id: Json, code: i64, msg: &str) -> Json {
+    Json::obj(vec![
+        ("jsonrpc", Json::s("2.0")),
+        ("id", id),
+        ("error", Json::obj(vec![("code", Json::Num(code as f64)), ("message", Json::s(msg))])),
+    ])
+}
+
+/// Dispatch an MCP tool call directly in-process. Returns `(output_text, is_error)`.
+pub fn dispatch_tool(name: &str, args: &Json) -> (String, bool) {
+    match exec_tool(name, args) {
+        Ok(text) => (text, false),
+        Err(err) => (err, true),
+    }
+}
+
+fn req_str<'a>(args: &'a Json, key: &str) -> Result<&'a str, String> {
+    args.get(key).and_then(|v| v.as_str()).ok_or_else(|| format!("missing string argument '{}'", key))
+}
+
+fn format_report(report: &types::VerificationReport, verbose: bool) -> String {
+    let mut lines = Vec::new();
+    for d in &report.diagnostics {
+        lines.push(d.to_string());
+    }
+    if verbose {
+        for p in &report.proofs {
+            let tag = match p.status {
+                ProofStatus::Proved => "PROVED  ",
+                ProofStatus::Refuted => "REFUTED ",
+                ProofStatus::Unproved => "UNPROVED",
+            };
+            lines.push(format!("[{}] {:<26} ({:<18}) {} — {}", tag, p.label, p.method, p.span, p.detail));
+        }
+    } else {
+        for p in &report.proofs {
+            if p.status == ProofStatus::Refuted {
+                lines.push(format!("[REFUTED ] {} ({}) {} — {}", p.label, p.method, p.span, p.detail));
+            }
+        }
+    }
+    lines.push(format!(
+        "Verification summary: {} proved, {} refuted, {} unproved, {} diagnostics",
+        report.proved_count(),
+        report.refuted_count(),
+        report.unproved_count(),
+        report.diagnostics.len()
+    ));
+    lines.join("\n")
+}
+
+fn audit_text() -> String {
+    let exe = env::current_exe().ok();
+    let bytes = exe.as_ref().and_then(|p| fs::metadata(p).ok()).map(|m| m.len()).unwrap_or(0);
+    let mb = bytes as f64 / (1024.0 * 1024.0);
+    let mut out = format!(
+        "ALEPH v{} | binary: {} bytes ({:.2} KB / {:.3} MB) | target: 10.00 MB ({}) | 0 external deps\n",
+        SERVER_VERSION,
+        bytes,
+        bytes as f64 / 1024.0,
+        mb,
+        if mb < 10.0 { "PASS" } else { "OVER" }
+    );
+    out.push_str(&format!("Math modules ({}):\n", math::engine_domains().len()));
+    for (n, d) in math::engine_domains() {
+        out.push_str(&format!("  - {:<13}: {}\n", n, d));
+    }
+    out.push_str(&format!("Logic modules ({}):\n", logic::engine_domains().len()));
+    for (n, d) in logic::engine_domains() {
+        out.push_str(&format!("  - {:<15}: {}\n", n, d));
+    }
+    out.push_str(&format!("Shared IR: {} | AI codec: @ALC1 | MCP server: stdio JSON-RPC 2.0", ir::IR_VERSION));
+    out
+}
+
+fn exec_tool(name: &str, args: &Json) -> Result<String, String> {
+    match name {
+        "aleph_check" | "aleph_prove" => {
+            let code = req_str(args, "code")?;
+            let prog = parser::parse(code).map_err(|d| d.to_string())?;
+            let report = types::verify_program(&prog);
+            let txt = format_report(&report, name == "aleph_prove");
+            if report.has_errors() { Err(txt) } else { Ok(txt) }
+        }
+        "aleph_run" => {
+            let code = req_str(args, "code")?;
+            let prog = parser::parse(code).map_err(|d| d.to_string())?;
+            let report = types::verify_program(&prog);
+            let mut out = vec![format_report(&report, false)];
+            if report.has_errors() {
+                return Err(format!("{}\nRefused to execute due to verification errors.", out.join("\n")));
+            }
+            let res = vm::run_program(&prog)?;
+            for line in &res.outputs {
+                out.push(line.clone());
+            }
+            if !matches!(res.value, vm::Value::Void) && res.outputs.is_empty() {
+                out.push(format!("{}", res.value));
+            }
+            out.push(format!("VM finished in {} instructions.", res.instructions_executed));
+            Ok(out.join("\n"))
+        }
+        "aleph_distill" => {
+            let code = req_str(args, "code")?;
+            let prog = parser::parse(code).map_err(|d| d.to_string())?;
+            let d = prune::distill_program(&prog, code);
+            let after = format_program(&d.distilled);
+            Ok(format!(
+                "Lines: {} -> {} ({:.1}% saved) | Bytes: {} -> {} | Est. tokens: {} -> {} ({:.1}% saved)\n---\n{}",
+                d.lines_before, d.lines_after, d.line_savings_pct(),
+                d.bytes_before, d.bytes_after,
+                d.tokens_before, d.tokens_after, d.token_savings_pct(),
+                after
+            ))
+        }
+        "aleph_ir" => {
+            let code = req_str(args, "code")?;
+            let prog = parser::parse(code).map_err(|d| d.to_string())?;
+            let rep = ir::optimize_and_validate(&ir::lower_program(&prog));
+            let emitted = ir::emit_compact(&rep.optimized);
+            let rt_ok = ir::parse_compact(&emitted)? == rep.optimized;
+            let mut summary = format!(
+                "IR1 summary: {} items | {} folded | {} bytes ({} -> ~{} est. tok) | roundtrip={} | cycles={} | logic_warnings={}",
+                rep.optimized.items.len(), rep.folded_nodes, emitted.len(),
+                estimate_tokens(code), estimate_tokens(&emitted), rt_ok,
+                rep.scc_cycles.len(), rep.logic_warnings.len()
+            );
+            for w in &rep.logic_warnings {
+                summary.push_str(&format!("\n[IR-LOGIC-WARN] {}", w));
+            }
+            for c in &rep.scc_cycles {
+                summary.push_str(&format!("\n[IR-REC-SCC] {:?}", c));
+            }
+            Ok(format!("{}\n---\n{}", summary, emitted))
+        }
+        "aleph_pack" => {
+            let code = req_str(args, "code")?;
+            let prog = parser::parse(code).map_err(|d| d.to_string())?;
+            let packed = pack_ai(&prog);
+            Ok(format!(
+                "Packed: {} -> {} bytes (~{} -> ~{} est. tok)\n---\n{}",
+                code.len(), packed.len(), estimate_tokens(code), estimate_tokens(&packed), packed
+            ))
+        }
+        "aleph_unpack" => {
+            let packed = req_str(args, "packed")?;
+            let prog = unpack_ai(packed)?;
+            Ok(format_program(&prog))
+        }
+        "aleph_math" => {
+            let op = req_str(args, "op")?;
+            let str_args: Vec<String> = args
+                .get("args")
+                .and_then(|v| v.as_arr())
+                .map(|xs| xs.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+                .unwrap_or_default();
+            let mut argv = vec![op.to_string()];
+            argv.extend(str_args);
+            crate::exec_math_string(&argv)
+        }
+        "aleph_logic" => {
+            let op = req_str(args, "op")?;
+            let mut argv = vec![op.to_string()];
+            if let Some(f) = args.get("formula").and_then(|v| v.as_str()) {
+                argv.push(f.to_string());
+            }
+            crate::exec_logic_string(&argv)
+        }
+        "aleph_cad_inspect" => {
+            let code = req_str(args, "code")?;
+            let prog = parser::parse(code).map_err(|d| d.to_string())?;
+            let mut lines = Vec::new();
+            let mut strict_fail = false;
+            for item in &prog.items {
+                if let Item::Domain(d) = item {
+                    if d.kind == DomainKind::Mesh {
+                        let mesh = domains::mesh3d::build_mesh(d);
+                        let mr = mesh.inspect();
+                        lines.push(format!("Inspect [mesh] \"{}\": {}", mesh.name, mr.summary_line()));
+                        lines.push(format!(
+                            "  BBox: ({:.2}, {:.2}, {:.2}) .. ({:.2}, {:.2}, {:.2}) {}",
+                            mr.bbox_min.x, mr.bbox_min.z, mr.bbox_min.y,
+                            mr.bbox_max.x, mr.bbox_max.z, mr.bbox_max.y,
+                            mr.units
+                        ));
+                        if mesh.strict && (!mr.watertight || !mr.bed_fit) {
+                            strict_fail = true;
+                        }
+                    }
+                }
+            }
+            if lines.is_empty() {
+                return Ok("No `mesh` blocks found.".into());
+            }
+            if strict_fail { Err(lines.join("\n")) } else { Ok(lines.join("\n")) }
+        }
+        "aleph_build" => {
+            let code = req_str(args, "code")?;
+            let out_dir = req_str(args, "out_dir")?;
+            let prog = parser::parse(code).map_err(|d| d.to_string())?;
+            let report = types::verify_program(&prog);
+            if report.has_errors() {
+                return Err(format_report(&report, false));
+            }
+            let base = PathBuf::from(out_dir);
+            fs::create_dir_all(&base).map_err(|e| e.to_string())?;
+            let mut built = Vec::new();
+            for item in &prog.items {
+                if let Item::Domain(d) = item {
+                    let slug = crate::slugify(&d.name);
+                    match d.kind {
+                        DomainKind::App | DomainKind::Web => {
+                            let p = base.join(format!("{}.html", slug));
+                            fs::write(&p, domains::web::build_web_html(d, &report)).map_err(|e| e.to_string())?;
+                            built.push(format!("Built [{}] {}", d.kind.as_str(), p.display()));
+                        }
+                        DomainKind::Game => {
+                            let p = base.join(format!("{}.html", slug));
+                            fs::write(&p, domains::game::build_game_html(d, &report)).map_err(|e| e.to_string())?;
+                            built.push(format!("Built [game] {}", p.display()));
+                        }
+                        DomainKind::Mesh => {
+                            let mesh = domains::mesh3d::build_mesh(d);
+                            let mr = mesh.inspect();
+                            if mesh.strict && (!mr.watertight || !mr.bed_fit) {
+                                return Err(format!("strict CAD rejected '{}': {}", mesh.name, mr.summary_line()));
+                            }
+                            fs::write(base.join(format!("{}.obj", slug)), mesh.to_obj()).map_err(|e| e.to_string())?;
+                            fs::write(base.join(format!("{}.stl", slug)), mesh.to_stl_binary()).map_err(|e| e.to_string())?;
+                            fs::write(base.join(format!("{}.3mf", slug)), domains::cad_export::export_3mf(&mesh)).map_err(|e| e.to_string())?;
+                            fs::write(base.join(format!("{}.step", slug)), domains::cad_export::export_step_faceted(&mesh)).map_err(|e| e.to_string())?;
+                            fs::write(base.join(format!("{}_blueprint.svg", slug)), domains::cad_export::export_blueprint_svg(&mesh, &mr)).map_err(|e| e.to_string())?;
+                            fs::write(base.join(format!("{}_3d.html", slug)), mesh.to_viewer_html(&report, &mr)).map_err(|e| e.to_string())?;
+                            built.push(format!("Built [mesh/CAD] {} ({})", mesh.name, mr.summary_line()));
+                        }
+                        DomainKind::Video => {
+                            let spec = domains::video::parse_video(d);
+                            fs::write(base.join(format!("{}.gif", slug)), domains::video::render_gif(&spec)).map_err(|e| e.to_string())?;
+                            fs::write(base.join(format!("{}.wav", slug)), domains::video::render_wav(&spec)).map_err(|e| e.to_string())?;
+                            fs::write(base.join(format!("{}_studio.html", slug)), domains::video::build_video_editor_html(&spec, &report)).map_err(|e| e.to_string())?;
+                            built.push(format!("Built [video] {} (.gif/.wav/_studio.html)", slug));
+                        }
+                    }
+                }
+            }
+            if built.is_empty() { Ok("No domain blocks found.".into()) } else { Ok(built.join("\n")) }
+        }
+        "aleph_audit" => Ok(audit_text()),
+        other => Err(format!("unknown MCP tool '{}'", other)),
+    }
+}

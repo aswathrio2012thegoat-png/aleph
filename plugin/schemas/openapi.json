@@ -1,0 +1,598 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "ALEPH Universal AI-Agent Plugin API",
+    "version": "0.5.0",
+    "description": "REST/OpenAPI wrapper over ALEPH's pure-Rust MCP server (Math, Logic/SAT, formal proofs, IR1, @ALC1, Sculta-Pipe CAD, app/game/video builder)."
+  },
+  "servers": [
+    {
+      "url": "http://127.0.0.1:8765"
+    }
+  ],
+  "paths": {
+    "/health": {
+      "get": {
+        "operationId": "health",
+        "summary": "Server health check",
+        "responses": {
+          "200": {
+            "description": "OK"
+          }
+        }
+      }
+    },
+    "/tools": {
+      "get": {
+        "operationId": "listTools",
+        "summary": "List available ALEPH MCP tools",
+        "responses": {
+          "200": {
+            "description": "Tool list"
+          }
+        }
+      }
+    },
+    "/tools/aleph_check": {
+      "post": {
+        "operationId": "aleph_check",
+        "summary": "Type-check, dimensional-unit-check, and formally verify ALEPH source code using the built-in hyper-math prover.",
+        "description": "Type-check, dimensional-unit-check, and formally verify ALEPH source code using the built-in hyper-math prover.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "code": {
+                    "type": "string",
+                    "description": "ALEPH (.al) source code to verify."
+                  }
+                },
+                "required": [
+                  "code"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Tool execution result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "output": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/tools/aleph_prove": {
+      "post": {
+        "operationId": "aleph_prove",
+        "summary": "Return detailed formal proof certificates (PROVED, REFUTED with counterexample, or UNPROVED) for ALEPH code.",
+        "description": "Return detailed formal proof certificates (PROVED, REFUTED with counterexample, or UNPROVED) for ALEPH code.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "code": {
+                    "type": "string",
+                    "description": "ALEPH (.al) source code to verify."
+                  }
+                },
+                "required": [
+                  "code"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Tool execution result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "output": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/tools/aleph_run": {
+      "post": {
+        "operationId": "aleph_run",
+        "summary": "Verify and execute ALEPH code on the built-in bytecode VM (with native Math & Logic builtins). Refuses execution if proo",
+        "description": "Verify and execute ALEPH code on the built-in bytecode VM (with native Math & Logic builtins). Refuses execution if proofs are refuted or unit errors exist.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "code": {
+                    "type": "string",
+                    "description": "ALEPH (.al) source code containing fn main()."
+                  }
+                },
+                "required": [
+                  "code"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Tool execution result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "output": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/tools/aleph_distill": {
+      "post": {
+        "operationId": "aleph_distill",
+        "summary": "Run semantic necessity analysis (PDG backward slicing, prover branch/guard subsumption, copy propagation, CSE) and retur",
+        "description": "Run semantic necessity analysis (PDG backward slicing, prover branch/guard subsumption, copy propagation, CSE) and return minimal distilled ALEPH code with savings stats.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "code": {
+                    "type": "string",
+                    "description": "ALEPH (.al) source code to prune and optimize."
+                  }
+                },
+                "required": [
+                  "code"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Tool execution result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "output": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/tools/aleph_ir": {
+      "post": {
+        "operationId": "aleph_ir",
+        "summary": "Lower ALEPH source to Universal Shared IR (IR1), fold constants/ground math, detect recursive SCCs & topological order, ",
+        "description": "Lower ALEPH source to Universal Shared IR (IR1), fold constants/ground math, detect recursive SCCs & topological order, check precondition SAT, and verify round-trip fidelity.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "code": {
+                    "type": "string",
+                    "description": "ALEPH (.al) source code."
+                  }
+                },
+                "required": [
+                  "code"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Tool execution result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "output": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/tools/aleph_pack": {
+      "post": {
+        "operationId": "aleph_pack",
+        "summary": "Compress ALEPH (.al) source into lossless bijective compact AI wire format (@ALC1).",
+        "description": "Compress ALEPH (.al) source into lossless bijective compact AI wire format (@ALC1).",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "code": {
+                    "type": "string",
+                    "description": "ALEPH (.al) source code."
+                  }
+                },
+                "required": [
+                  "code"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Tool execution result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "output": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/tools/aleph_unpack": {
+      "post": {
+        "operationId": "aleph_unpack",
+        "summary": "Decode lossless @ALC1 wire format back into canonically formatted human ALEPH (.al) code.",
+        "description": "Decode lossless @ALC1 wire format back into canonically formatted human ALEPH (.al) code.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "packed": {
+                    "type": "string",
+                    "description": "@ALC1 compact wire-format payload."
+                  }
+                },
+                "required": [
+                  "packed"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Tool execution result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "output": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/tools/aleph_math": {
+      "post": {
+        "operationId": "aleph_math",
+        "summary": "Invoke ALEPH's pure-Rust Mathematics Engine directly (ops: prime, factor, gcd, lcm, modpow, totient, fib, ncr, npr, cata",
+        "description": "Invoke ALEPH's pure-Rust Mathematics Engine directly (ops: prime, factor, gcd, lcm, modpow, totient, fib, ncr, npr, catalan, det2, normal_cdf, entropy, fft, sha256, mandelbrot, list).",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "op": {
+                    "type": "string",
+                    "description": "Math operation name (e.g. 'prime', 'factor', 'gcd', 'ncr', 'det2', 'fft', 'sha256', 'list')."
+                  },
+                  "args": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "String arguments passed to the math operation."
+                  }
+                },
+                "required": [
+                  "op"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Tool execution result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "output": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/tools/aleph_logic": {
+      "post": {
+        "operationId": "aleph_logic",
+        "summary": "Invoke ALEPH's pure-Rust Logic Engine directly (ops: sat, taut, unsat, models, cnf, list) using Tseitin CNF + DPLL SAT.",
+        "description": "Invoke ALEPH's pure-Rust Logic Engine directly (ops: sat, taut, unsat, models, cnf, list) using Tseitin CNF + DPLL SAT.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "op": {
+                    "type": "string",
+                    "description": "Logic operation: 'sat', 'taut', 'unsat', 'models', 'cnf', or 'list'."
+                  },
+                  "formula": {
+                    "type": "string",
+                    "description": "Propositional formula, e.g. '(a | b) & (!a | c) & (!b | !c)' (optional for 'list')."
+                  }
+                },
+                "required": [
+                  "op"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Tool execution result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "output": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/tools/aleph_cad_inspect": {
+      "post": {
+        "operationId": "aleph_cad_inspect",
+        "summary": "Inspect Sculta-Pipe 3D CAD mesh blocks in ALEPH code for watertightness (WT), non-manifold edges (NM), boundary edges (B",
+        "description": "Inspect Sculta-Pipe 3D CAD mesh blocks in ALEPH code for watertightness (WT), non-manifold edges (NM), boundary edges (B), Euler characteristic, genus, volume, overhang %, and 256x256 bed fit.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "code": {
+                    "type": "string",
+                    "description": "ALEPH (.al) source containing one or more `mesh` blocks."
+                  }
+                },
+                "required": [
+                  "code"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Tool execution result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "output": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/tools/aleph_build": {
+      "post": {
+        "operationId": "aleph_build",
+        "summary": "Compile ALEPH domain blocks (app/web HTML, game Canvas HTML, Sculta-Pipe CAD .obj/.stl/.3mf/.step/.svg, video .gif/.wav)",
+        "description": "Compile ALEPH domain blocks (app/web HTML, game Canvas HTML, Sculta-Pipe CAD .obj/.stl/.3mf/.step/.svg, video .gif/.wav) into a target directory.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "code": {
+                    "type": "string",
+                    "description": "ALEPH (.al) source containing domain blocks."
+                  },
+                  "out_dir": {
+                    "type": "string",
+                    "description": "Directory path to write generated artifacts."
+                  }
+                },
+                "required": [
+                  "code",
+                  "out_dir"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Tool execution result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "output": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/tools/aleph_audit": {
+      "post": {
+        "operationId": "aleph_audit",
+        "summary": "Report ALEPH binary size vs the 10 MB core target, zero-dependency status, and implemented Math/Logic/IR/Domain modules.",
+        "description": "Report ALEPH binary size vs the 10 MB core target, zero-dependency status, and implemented Math/Logic/IR/Domain modules.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {},
+                "required": []
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Tool execution result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "output": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "name": "aleph",
+  "version": "0.5.0",
+  "description": "AI-native computational language, hyper-math prover, pure-Rust Math & Logic engines, Universal IR1, @ALC1 codec, and Sculta-Pipe CAD — packaged as a <1 MB zero-dependency MCP plugin.",
+  "license": "MIT",
+  "skills": ["./plugin/skill"],
+  "mcpServers": "./.mcp.json"
+}

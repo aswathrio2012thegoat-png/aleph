@@ -1,0 +1,9 @@
+{
+  "servers": {
+    "aleph": {
+      "type": "stdio",
+      "command": "aleph",
+      "args": ["mcp"]
+    }
+  }
+}

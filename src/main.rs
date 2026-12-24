@@ -1,0 +1,666 @@
+#![allow(dead_code)]
+mod ast;
+mod domains;
+mod ir;
+mod json;
+mod lexer;
+mod logic;
+mod math;
+mod mcp;
+mod parser;
+mod printer;
+mod prover;
+mod prune;
+mod span;
+mod sym;
+mod types;
+mod units;
+mod vm;
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod tests_engine;
+
+use ast::{DomainKind, Item};
+use printer::{estimate_tokens, format_program, pack_ai, unpack_ai};
+use prover::ProofStatus;
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process;
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    if args.len() < 2 {
+        print_usage();
+        process::exit(0);
+    }
+
+    let cmd = args[1].as_str();
+    let res = match cmd {
+        "info" | "version" | "--version" | "-v" => cmd_info(),
+        "audit" => cmd_audit(),
+        "help" | "--help" | "-h" => {
+            print_usage();
+            Ok(())
+        }
+        "mcp" => cmd_mcp(&args[2..]),
+        "check" => require_file(&args, 2).and_then(|f| cmd_check(&f, false)),
+        "prove" => require_file(&args, 2).and_then(|f| cmd_check(&f, true)),
+        "ir" => require_file(&args, 2).and_then(|f| cmd_ir(&f, find_opt(&args, "-o").as_deref())),
+        "math" => cmd_math(&args[2..]),
+        "logic" => cmd_logic(&args[2..]),
+        "inspect" => require_file(&args, 2).and_then(|f| cmd_inspect(&f)),
+        "run" => require_file(&args, 2).and_then(|f| cmd_run(&f)),
+        "distill" | "prune" => {
+            let file = require_file(&args, 2);
+            let out = find_opt(&args, "-o");
+            file.and_then(|f| cmd_distill(&f, out.as_deref()))
+        }
+        "build" => {
+            let file = require_file(&args, 2);
+            let out = find_opt(&args, "-o");
+            file.and_then(|f| cmd_build(&f, out.as_deref()))
+        }
+        "pack" => {
+            let file = require_file(&args, 2);
+            let out = find_opt(&args, "-o");
+            file.and_then(|f| cmd_pack(&f, out.as_deref()))
+        }
+        "unpack" => {
+            let file = require_file(&args, 2);
+            let out = find_opt(&args, "-o");
+            file.and_then(|f| cmd_unpack(&f, out.as_deref()))
+        }
+        "fmt" => require_file(&args, 2).and_then(|f| cmd_fmt(&f)),
+        other => Err(format!("unknown command '{}'. Run `aleph help`.", other)),
+    };
+
+    if let Err(e) = res {
+        eprintln!("error: {}", e);
+        process::exit(1);
+    }
+}
+
+fn print_usage() {
+    println!(
+        "Aleph v0.5.0 — AI-Native Computational Language & Universal AI-Agent Plugin
+Usage:
+  aleph mcp   [--tools-json]         Start MCP stdio JSON-RPC 2.0 server (for AI agents)
+  aleph check <file.al>              Type-check, unit-check, and verify proofs
+  aleph prove <file.al>              Print detailed formal proof certificates
+  aleph ir    <file.al> [-o out.ir]  Emit validated compact IR1 & dep/SAT analysis
+  aleph math  <op> [args...]         Run Math Engine (prime, factor, gcd, lcm, fib, ncr,
+                                     modpow, totient, det2, fft, sha256, entropy, normal_cdf)
+  aleph logic <op> <formula>         Run Logic Engine (sat, taut, unsat, models, cnf)
+  aleph inspect <file.al>            Sculta CAD mesh inspection (WT/NM/B/genus/bed)
+  aleph run   <file.al>              Verify and execute on the Aleph bytecode VM
+  aleph distill <file.al> [-o out]   Analyze necessity & prune unneeded code
+  aleph build <file.al> [-o dir]     Compile app/web/game/mesh(CAD)/video targets
+  aleph pack  <file.al> [-o out.alc] Encode to compact AI wire format (.alc)
+  aleph unpack <file.alc> [-o out]   Decode .alc back into formatted human .al
+  aleph fmt   <file.al>              Format source canonically
+  aleph audit                        Audit binary size (<10 MB core target) & modules
+  aleph info                         Show toolchain footprint & capabilities"
+    );
+}
+
+fn cmd_info() -> Result<(), String> {
+    let exe = env::current_exe().ok();
+    let size_kb = exe
+        .and_then(|p| fs::metadata(p).ok())
+        .map(|m| m.len() as f64 / 1024.0)
+        .unwrap_or(0.0);
+    println!("Aleph v0.5.0 (Math + Logic + IR1 + Sculta-Pipe CAD + Universal MCP Plugin)");
+    println!("  Binary size   : {:.1} KB ({:.2} MB) / 10.00 MB core target — zero external deps", size_kb, size_kb / 1024.0);
+    println!("  MCP server    : `aleph mcp` (stdio JSON-RPC 2.0, 12 tools, 3 resources, 2 prompts)");
+    println!("  Math Engine   : {} modules (foundational, algebra, geometry, calculus, prob_stats, discrete_adv, applied)", math::engine_domains().len());
+    println!("  Logic Engine  : {} modules (propositional/DPLL, fol/Horn/CSP/STLC, temporal_modal LTL/Kripke, DPLL(T) bridge)", logic::engine_domains().len());
+    println!("  Shared IR     : {} deterministic S-expression codec + folding + SCC/topo + SAT spec checks", ir::IR_VERSION);
+    println!("  Prover engines: SymbolicAlgebra, PolynomialIdentity, SumOfSquares, RadicalSOS,");
+    println!("                  Interval, FourierMotzkin, IntervalBnB, Totality, Linearity, UnitGroup");
+    println!("  Pruner passes : PDG backward slice, prover branch/guard subsumption, copy prop,");
+    println!("                  algebraic/trig no-op folding, pure CSE dedup, forwarder collapse");
+    println!("  Built-in kits : app/web (.html), game (.html Canvas),");
+    println!("                  mesh/CAD Sculta-Pipe (.obj/.stl/.3mf/.step/.svg/.html + WT/NM/B/g),");
+    println!("                  video (.gif LZW/.wav PCM/.html NLE studio), CLI bytecode VM");
+    println!("  AI codec      : lossless bijective .al <-> .alc (@ALC1) + @IR1");
+    Ok(())
+}
+
+fn require_file(args: &[String], idx: usize) -> Result<String, String> {
+    args.get(idx).cloned().ok_or_else(|| "missing input file path".to_string())
+}
+
+fn find_opt(args: &[String], flag: &str) -> Option<String> {
+    args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
+}
+
+fn read_parse(path: &str) -> Result<(String, ast::Program), String> {
+    let src = fs::read_to_string(path).map_err(|e| format!("failed to read '{}': {}", path, e))?;
+    let prog = parser::parse(&src).map_err(|d| d.to_string())?;
+    Ok((src, prog))
+}
+
+fn print_report(report: &types::VerificationReport, verbose: bool) {
+    for d in &report.diagnostics {
+        eprintln!("{}", d);
+    }
+    if verbose {
+        for p in &report.proofs {
+            let tag = match p.status {
+                ProofStatus::Proved => "PROVED  ",
+                ProofStatus::Refuted => "REFUTED ",
+                ProofStatus::Unproved => "UNPROVED",
+            };
+            println!(
+                "  [{}] {:<26} ({:<18}) {} — {}",
+                tag, p.label, p.method, p.span, p.detail
+            );
+        }
+    } else {
+        for p in &report.proofs {
+            if p.status == ProofStatus::Refuted {
+                eprintln!(
+                    "  [REFUTED ] {} ({}) {} — {}",
+                    p.label, p.method, p.span, p.detail
+                );
+            }
+        }
+    }
+    println!(
+        "Verification summary: {} proved, {} refuted, {} unproved, {} diagnostics",
+        report.proved_count(),
+        report.refuted_count(),
+        report.unproved_count(),
+        report.diagnostics.len()
+    );
+}
+
+fn cmd_check(path: &str, verbose: bool) -> Result<(), String> {
+    let (_, prog) = read_parse(path)?;
+    let report = types::verify_program(&prog);
+    print_report(&report, verbose);
+    if report.has_errors() {
+        Err("verification failed (errors or refuted proofs found)".into())
+    } else {
+        Ok(())
+    }
+}
+
+fn cmd_run(path: &str) -> Result<(), String> {
+    let (_, prog) = read_parse(path)?;
+    let report = types::verify_program(&prog);
+    print_report(&report, false);
+    if report.has_errors() {
+        return Err("refusing to run program with refuted proofs or unit/type errors".into());
+    }
+    let res = vm::run_program(&prog)?;
+    for line in &res.outputs {
+        println!("{}", line);
+    }
+    if !matches!(res.value, vm::Value::Void) && res.outputs.is_empty() {
+        println!("{}", res.value);
+    }
+    println!("VM finished in {} instructions.", res.instructions_executed);
+    Ok(())
+}
+
+fn cmd_distill(path: &str, out_path: Option<&str>) -> Result<(), String> {
+    let (src, prog) = read_parse(path)?;
+    let pre_report = types::verify_program(&prog);
+    let distill = prune::distill_program(&prog, &src);
+    let after_src = format_program(&distill.distilled);
+    let post_report = types::verify_program(&distill.distilled);
+
+    println!("=== Aleph Semantic Necessity Report: {} ===", path);
+    if distill.findings.is_empty() {
+        println!("  Every line is semantically essential (0 redundancies found).");
+    } else {
+        for f in &distill.findings {
+            println!("  [{:<11}] {:<5} {:<28} -> {}", f.kind.label(), f.span, f.subject, f.reason);
+        }
+    }
+    println!(
+        "\nCompression Summary:\n  Lines : {} -> {} ({:.1}% saved)\n  Bytes : {} -> {}\n  Tokens: {} -> {} ({:.1}% saved, est. BPE)\n  Proofs: {} proved before -> {} proved after (refuted: {})",
+        distill.lines_before,
+        distill.lines_after,
+        distill.line_savings_pct(),
+        distill.bytes_before,
+        distill.bytes_after,
+        distill.tokens_before,
+        distill.tokens_after,
+        distill.token_savings_pct(),
+        pre_report.proved_count(),
+        post_report.proved_count(),
+        post_report.refuted_count(),
+    );
+
+    if let Some(op) = out_path {
+        if let Some(parent) = Path::new(op).parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| format!("failed to mkdir '{}': {}", parent.display(), e))?;
+            }
+        }
+        fs::write(op, &after_src).map_err(|e| format!("failed to write '{}': {}", op, e))?;
+        println!("\nWrote distilled program to {}", op);
+    } else {
+        println!("\n--- Distilled Output ---\n{}", after_src);
+    }
+    Ok(())
+}
+
+fn cmd_inspect(path: &str) -> Result<(), String> {
+    let (_, prog) = read_parse(path)?;
+    let mut found = 0usize;
+    for item in &prog.items {
+        if let Item::Domain(d) = item {
+            if d.kind == DomainKind::Mesh {
+                let mesh = domains::mesh3d::build_mesh(d);
+                let mr = mesh.inspect();
+                println!("Inspect [mesh] \"{}\":", mesh.name);
+                println!("  {}", mr.summary_line());
+                println!(
+                    "  BBox: ({:.2}, {:.2}, {:.2}) .. ({:.2}, {:.2}, {:.2}) {}",
+                    mr.bbox_min.x, mr.bbox_min.z, mr.bbox_min.y,
+                    mr.bbox_max.x, mr.bbox_max.z, mr.bbox_max.y,
+                    mr.units
+                );
+                if mesh.strict && (!mr.watertight || !mr.bed_fit) {
+                    return Err(format!("strict CAD check failed for '{}'", mesh.name));
+                }
+                found += 1;
+            }
+        }
+    }
+    if found == 0 {
+        println!("No `mesh` blocks found in '{}'.", path);
+    }
+    Ok(())
+}
+
+fn cmd_build(path: &str, out_dir: Option<&str>) -> Result<(), String> {
+    let (_, prog) = read_parse(path)?;
+    let report = types::verify_program(&prog);
+    print_report(&report, false);
+    if report.has_errors() {
+        return Err("build aborted due to verification errors".into());
+    }
+
+    let base_dir = match out_dir {
+        Some(d) => PathBuf::from(d),
+        None => Path::new(path).parent().unwrap_or_else(|| Path::new(".")).join("dist"),
+    };
+    fs::create_dir_all(&base_dir).map_err(|e| format!("mkdir '{}': {}", base_dir.display(), e))?;
+
+    let mut built = 0usize;
+    for item in &prog.items {
+        if let Item::Domain(d) = item {
+            let slug = slugify(&d.name);
+            match d.kind {
+                DomainKind::App | DomainKind::Web => {
+                    let html = domains::web::build_web_html(d, &report);
+                    let out = base_dir.join(format!("{}.html", slug));
+                    fs::write(&out, &html).map_err(|e| e.to_string())?;
+                    println!("Built [{}] {} ({:.1} KB)", d.kind.as_str(), out.display(), html.len() as f64 / 1024.0);
+                    built += 1;
+                }
+                DomainKind::Game => {
+                    let html = domains::game::build_game_html(d, &report);
+                    let out = base_dir.join(format!("{}.html", slug));
+                    fs::write(&out, &html).map_err(|e| e.to_string())?;
+                    println!("Built [game] {} ({:.1} KB)", out.display(), html.len() as f64 / 1024.0);
+                    built += 1;
+                }
+                DomainKind::Mesh => {
+                    let mesh = domains::mesh3d::build_mesh(d);
+                    let mr = mesh.inspect();
+                    println!("  CAD inspect: {}", mr.summary_line());
+                    if mesh.strict && (!mr.watertight || !mr.bed_fit) {
+                        return Err(format!(
+                            "strict CAD mode rejected mesh '{}' (WT={}, NM={}, B={}, bed_fit={})",
+                            mesh.name, mr.watertight, mr.non_manifold_edges, mr.boundary_edges, mr.bed_fit
+                        ));
+                    }
+                    let obj = mesh.to_obj();
+                    let stl = mesh.to_stl_binary();
+                    let threemf = domains::cad_export::export_3mf(&mesh);
+                    let step = domains::cad_export::export_step_faceted(&mesh);
+                    let svg = domains::cad_export::export_blueprint_svg(&mesh, &mr);
+                    let viewer = mesh.to_viewer_html(&report, &mr);
+                    let p_obj = base_dir.join(format!("{}.obj", slug));
+                    let p_stl = base_dir.join(format!("{}.stl", slug));
+                    let p_3mf = base_dir.join(format!("{}.3mf", slug));
+                    let p_step = base_dir.join(format!("{}.step", slug));
+                    let p_svg = base_dir.join(format!("{}_blueprint.svg", slug));
+                    let p_html = base_dir.join(format!("{}_3d.html", slug));
+                    fs::write(&p_obj, &obj).map_err(|e| e.to_string())?;
+                    fs::write(&p_stl, &stl).map_err(|e| e.to_string())?;
+                    fs::write(&p_3mf, &threemf).map_err(|e| e.to_string())?;
+                    fs::write(&p_step, &step).map_err(|e| e.to_string())?;
+                    fs::write(&p_svg, &svg).map_err(|e| e.to_string())?;
+                    fs::write(&p_html, &viewer).map_err(|e| e.to_string())?;
+                    println!(
+                        "Built [mesh/CAD] {} (.obj {:.0}KB, .stl {:.0}KB, .3mf {:.0}KB, .step {:.0}KB, .svg {:.0}KB, viewer {:.0}KB)",
+                        mesh.name,
+                        obj.len() as f64 / 1024.0,
+                        stl.len() as f64 / 1024.0,
+                        threemf.len() as f64 / 1024.0,
+                        step.len() as f64 / 1024.0,
+                        svg.len() as f64 / 1024.0,
+                        viewer.len() as f64 / 1024.0,
+                    );
+                    built += 1;
+                }
+                DomainKind::Video => {
+                    let spec = domains::video::parse_video(d);
+                    let gif = domains::video::render_gif(&spec);
+                    let wav = domains::video::render_wav(&spec);
+                    let studio = domains::video::build_video_editor_html(&spec, &report);
+                    let p_gif = base_dir.join(format!("{}.gif", slug));
+                    let p_wav = base_dir.join(format!("{}.wav", slug));
+                    let p_html = base_dir.join(format!("{}_studio.html", slug));
+                    fs::write(&p_gif, &gif).map_err(|e| e.to_string())?;
+                    fs::write(&p_wav, &wav).map_err(|e| e.to_string())?;
+                    fs::write(&p_html, &studio).map_err(|e| e.to_string())?;
+                    println!(
+                        "Built [video] {} ({:.1} KB gif), {} ({:.1} KB wav), {} ({:.1} KB studio)",
+                        p_gif.display(), gif.len() as f64 / 1024.0,
+                        p_wav.display(), wav.len() as f64 / 1024.0,
+                        p_html.display(), studio.len() as f64 / 1024.0
+                    );
+                    built += 1;
+                }
+            }
+        }
+    }
+
+    if built == 0 {
+        println!("No domain blocks (app/web/game/mesh/video) found in '{}'. Use `aleph run` for scripts.", path);
+    }
+    Ok(())
+}
+
+fn cmd_pack(path: &str, out_path: Option<&str>) -> Result<(), String> {
+    let (src, prog) = read_parse(path)?;
+    let packed = pack_ai(&prog);
+    let b_before = src.len();
+    let b_after = packed.len();
+    let t_before = estimate_tokens(&src);
+    let t_after = estimate_tokens(&packed);
+    println!(
+        "Packed AI wire format (.alc): {} -> {} bytes ({:.1}% saved), ~{} -> ~{} tokens ({:.1}% saved)",
+        b_before, b_after,
+        100.0 * (b_before.saturating_sub(b_after) as f64) / b_before.max(1) as f64,
+        t_before, t_after,
+        100.0 * (t_before.saturating_sub(t_after) as f64) / t_before.max(1) as f64,
+    );
+    if let Some(op) = out_path {
+        if let Some(parent) = Path::new(op).parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+        }
+        fs::write(op, &packed).map_err(|e| e.to_string())?;
+        println!("Wrote {}", op);
+    } else {
+        println!("{}", packed);
+    }
+    Ok(())
+}
+
+fn cmd_unpack(path: &str, out_path: Option<&str>) -> Result<(), String> {
+    let packed = fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let prog = unpack_ai(&packed)?;
+    let human = format_program(&prog);
+    if let Some(op) = out_path {
+        if let Some(parent) = Path::new(op).parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+        }
+        fs::write(op, &human).map_err(|e| e.to_string())?;
+        println!("Wrote {}", op);
+    } else {
+        print!("{}", human);
+    }
+    Ok(())
+}
+
+fn cmd_fmt(path: &str) -> Result<(), String> {
+    let (_, prog) = read_parse(path)?;
+    print!("{}", format_program(&prog));
+    Ok(())
+}
+
+fn cmd_ir(path: &str, out_path: Option<&str>) -> Result<(), String> {
+    let (src, prog) = read_parse(path)?;
+    let ir_prog = ir::lower_program(&prog);
+    let report = ir::optimize_and_validate(&ir_prog);
+    let emitted = ir::emit_compact(&report.optimized);
+    let roundtrip = ir::parse_compact(&emitted)?;
+    let rt_ok = roundtrip == report.optimized;
+
+    if let Some(op) = out_path {
+        if let Some(parent) = Path::new(op).parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+        }
+        fs::write(op, &emitted).map_err(|e| e.to_string())?;
+        println!("Wrote {} ({} bytes)", op, emitted.len());
+    } else {
+        print!("{}", emitted);
+    }
+    eprintln!(
+        "IR1 summary: {} items | {} folded | {} bytes ({} -> ~{} est. tok) | roundtrip={} | cycles={} | logic_warnings={}",
+        report.optimized.items.len(),
+        report.folded_nodes,
+        emitted.len(),
+        estimate_tokens(&src),
+        estimate_tokens(&emitted),
+        rt_ok,
+        report.scc_cycles.len(),
+        report.logic_warnings.len()
+    );
+    for w in &report.logic_warnings {
+        eprintln!("  [IR-LOGIC-WARN] {}", w);
+    }
+    for cyc in &report.scc_cycles {
+        eprintln!("  [IR-REC-SCC] {:?}", cyc);
+    }
+    if !rt_ok {
+        return Err("IR1 round-trip verification failed".into());
+    }
+    Ok(())
+}
+
+fn parse_u64_arg(args: &[String], i: usize) -> Result<u64, String> {
+    args.get(i).ok_or_else(|| format!("missing argument #{}", i))?.parse::<u64>().map_err(|e| e.to_string())
+}
+fn parse_i128_arg(args: &[String], i: usize) -> Result<i128, String> {
+    args.get(i).ok_or_else(|| format!("missing argument #{}", i))?.parse::<i128>().map_err(|e| e.to_string())
+}
+fn parse_f64_arg(args: &[String], i: usize) -> Result<f64, String> {
+    args.get(i).ok_or_else(|| format!("missing argument #{}", i))?.parse::<f64>().map_err(|e| e.to_string())
+}
+
+fn cmd_mcp(args: &[String]) -> Result<(), String> {
+    if args.first().map(|s| s.as_str()) == Some("--tools-json") {
+        println!("{}", mcp::tools_list_json().stringify());
+        return Ok(());
+    }
+    mcp::run_stdio_server()
+}
+
+pub(crate) fn exec_math_string(args: &[String]) -> Result<String, String> {
+    let op = args.first().map(|s| s.as_str()).unwrap_or("help");
+    let out = match op {
+        "prime" => format!("{}", math::foundational::is_prime(parse_u64_arg(args, 1)?)),
+        "factor" => {
+            let n = parse_u64_arg(args, 1)?;
+            let fs = math::foundational::factorize(n);
+            let s: Vec<String> = fs
+                .iter()
+                .map(|(p, e)| if *e == 1 { format!("{}", p) } else { format!("{}^{}", p, e) })
+                .collect();
+            s.join(" * ")
+        }
+        "gcd" => format!("{}", math::foundational::gcd_i128(parse_i128_arg(args, 1)?, parse_i128_arg(args, 2)?)),
+        "lcm" => format!("{}", math::foundational::lcm_i128(parse_i128_arg(args, 1)?, parse_i128_arg(args, 2)?).map_err(|e| e.to_string())?),
+        "modpow" => format!("{}", math::foundational::mod_pow(parse_u64_arg(args, 1)?, parse_u64_arg(args, 2)?, parse_u64_arg(args, 3)?)),
+        "totient" => format!("{}", math::foundational::totient(parse_u64_arg(args, 1)?)),
+        "fib" => format!("{}", math::foundational::fib_u128(parse_u64_arg(args, 1)? as u32).map_err(|e| e.to_string())?),
+        "ncr" => format!("{}", math::discrete_adv::n_choose_r(parse_u64_arg(args, 1)?, parse_u64_arg(args, 2)?).map_err(|e| e.to_string())?),
+        "npr" => format!("{}", math::discrete_adv::n_perm_r(parse_u64_arg(args, 1)?, parse_u64_arg(args, 2)?).map_err(|e| e.to_string())?),
+        "catalan" => format!("{}", math::discrete_adv::catalan(parse_u64_arg(args, 1)?).map_err(|e| e.to_string())?),
+        "det2" => {
+            let r0 = [parse_f64_arg(args, 1)?, parse_f64_arg(args, 2)?];
+            let r1 = [parse_f64_arg(args, 3)?, parse_f64_arg(args, 4)?];
+            let m = math::algebra::Matrix::from_rows(&[&r0[..], &r1[..]]).map_err(|e| e.to_string())?;
+            format!("{:.8}", m.det().map_err(|e| e.to_string())?)
+        }
+        "normal_cdf" => {
+            let x = parse_f64_arg(args, 1)?;
+            let mu = args.get(2).map(|s| s.parse::<f64>()).transpose().map_err(|e| e.to_string())?.unwrap_or(0.0);
+            let sd = args.get(3).map(|s| s.parse::<f64>()).transpose().map_err(|e| e.to_string())?.unwrap_or(1.0);
+            format!("{:.10}", math::prob_stats::normal_cdf(x, mu, sd).map_err(|e| e.to_string())?)
+        }
+        "entropy" => {
+            let ps: Result<Vec<f64>, _> = args[1..].iter().map(|s| s.parse::<f64>().map_err(|e| e.to_string())).collect();
+            format!("{:.10}", math::prob_stats::shannon_entropy_bits(&ps?).map_err(|e| e.to_string())?)
+        }
+        "fft" => {
+            let xs: Result<Vec<math::foundational::Complex>, String> = args[1..]
+                .iter()
+                .map(|s| s.parse::<f64>().map(|v| math::foundational::Complex::new(v, 0.0)).map_err(|e| e.to_string()))
+                .collect();
+            let res = math::applied::fft(&xs?).map_err(|e| e.to_string())?;
+            res.iter().enumerate().map(|(i, c)| format!("X[{}] = {}", i, c)).collect::<Vec<_>>().join("\n")
+        }
+        "sha256" => {
+            let text = args.get(1).map(|s| s.as_str()).unwrap_or("");
+            math::applied::sha256_hex(text.as_bytes())
+        }
+        "mandelbrot" => {
+            let re = parse_f64_arg(args, 1)?;
+            let im = parse_f64_arg(args, 2)?;
+            let it = args.get(3).map(|s| s.parse::<u32>()).transpose().map_err(|e| e.to_string())?.unwrap_or(100);
+            format!("{}", math::discrete_adv::mandelbrot_escape(re, im, it))
+        }
+        "list" | "help" => {
+            let mut lines = vec![
+                "ALEPH Math Engine CLI ops:".to_string(),
+                "  prime <n> | factor <n> | gcd <a> <b> | lcm <a> <b> | modpow <b> <e> <m>".to_string(),
+                "  totient <n> | fib <n> | ncr <n> <r> | npr <n> <r> | catalan <n>".to_string(),
+                "  det2 <a> <b> <c> <d> | normal_cdf <x> [mu] [sigma] | entropy <p1> <p2> ...".to_string(),
+                "  fft <x0> <x1> ... (power of 2) | sha256 <text> | mandelbrot <re> <im> [iter]".to_string(),
+                "\nImplemented Math Engine submodules:".to_string(),
+            ];
+            for (name, desc) in math::engine_domains() {
+                lines.push(format!("  {:<13}: {}", name, desc));
+            }
+            lines.join("\n")
+        }
+        other => return Err(format!("unknown math op '{}'. Run `aleph math help`.", other)),
+    };
+    Ok(out)
+}
+
+fn cmd_math(args: &[String]) -> Result<(), String> {
+    println!("{}", exec_math_string(args)?);
+    Ok(())
+}
+
+pub(crate) fn exec_logic_string(args: &[String]) -> Result<String, String> {
+    let op = args.first().map(|s| s.as_str()).unwrap_or("help");
+    if op == "help" || op == "list" {
+        let mut lines = vec![
+            "ALEPH Logic Engine CLI ops:".to_string(),
+            "  sat    <formula>   Check satisfiability via Tseitin + DPLL".to_string(),
+            "  taut   <formula>   Check tautology (validity)".to_string(),
+            "  unsat  <formula>   Check contradiction (unsatisfiability)".to_string(),
+            "  models <formula>   Enumerate up to 16 satisfying models".to_string(),
+            "  cnf    <formula>   Show Tseitin equisatisfiable CNF clause stats".to_string(),
+            "\nImplemented Logic Engine submodules:".to_string(),
+        ];
+        for (name, desc) in logic::engine_domains() {
+            lines.push(format!("  {:<15}: {}", name, desc));
+        }
+        return Ok(lines.join("\n"));
+    }
+    let formula_str = args.get(1).ok_or_else(|| "missing propositional formula".to_string())?;
+    let p = logic::propositional::parse_prop(formula_str)?;
+    let out = match op {
+        "sat" => match logic::propositional::check_sat(&p) {
+            logic::propositional::SatResult::Sat(m) => {
+                let kvs: Vec<String> = m.iter().map(|(k, v)| format!("{}={}", k, v)).collect();
+                format!("SAT {}", kvs.join(" "))
+            }
+            logic::propositional::SatResult::Unsat => "UNSAT".to_string(),
+        },
+        "taut" => if logic::propositional::is_tautology(&p) { "TAUTOLOGY" } else { "NOT_TAUTOLOGY" }.to_string(),
+        "unsat" => if logic::propositional::is_contradiction(&p) { "CONTRADICTION" } else { "SATISFIABLE" }.to_string(),
+        "models" => {
+            let ms = logic::propositional::enumerate_models(&p, 16);
+            let mut lines = vec![format!("{} model(s):", ms.len())];
+            for m in ms {
+                let kvs: Vec<String> = m.iter().map(|(k, v)| format!("{}={}", k, v)).collect();
+                lines.push(format!("  {}", kvs.join(" ")));
+            }
+            lines.join("\n")
+        }
+        "cnf" => {
+            let cnf = logic::propositional::tseitin_cnf(&p);
+            let mut lines = vec![format!("vars={} (orig={}) clauses={}", cnf.num_vars, cnf.original_vars, cnf.clauses.len())];
+            for c in cnf.clauses.iter().take(24) {
+                lines.push(format!("  {:?}", c));
+            }
+            lines.join("\n")
+        }
+        other => return Err(format!("unknown logic op '{}'. Run `aleph logic help`.", other)),
+    };
+    Ok(out)
+}
+
+fn cmd_logic(args: &[String]) -> Result<(), String> {
+    println!("{}", exec_logic_string(args)?);
+    Ok(())
+}
+
+fn cmd_audit() -> Result<(), String> {
+    let exe = env::current_exe().map_err(|e| e.to_string())?;
+    let bytes = fs::metadata(&exe).map_err(|e| e.to_string())?.len();
+    let mb = bytes as f64 / (1024.0 * 1024.0);
+    let target_mb = 10.0;
+    println!("=== ALEPH v{} Core Footprint Audit ===", mcp::SERVER_VERSION);
+    println!("  Executable    : {}", exe.display());
+    println!("  Binary size   : {} bytes ({:.2} KB / {:.3} MB)", bytes, bytes as f64 / 1024.0, mb);
+    println!("  Core target   : {:.2} MB -> {} ({:.1}% of budget used)", target_mb, if mb < target_mb { "PASS" } else { "OVER" }, 100.0 * mb / target_mb);
+    println!("  Dependencies  : 0 external crates (pure Rust std)");
+    println!("  MCP Plugin    : `aleph mcp` (JSON-RPC 2.0 stdio, 12 tools, 3 resources, 2 prompts)");
+    println!("  Math modules  : {}", math::engine_domains().len());
+    for (n, d) in math::engine_domains() {
+        println!("    - {:<13}: {}", n, d);
+    }
+    println!("  Logic modules : {}", logic::engine_domains().len());
+    for (n, d) in logic::engine_domains() {
+        println!("    - {:<15}: {}", n, d);
+    }
+    println!("  Shared IR     : {} (AST -> IR1 -> fold/SCC/SAT -> S-exp round-trip)", ir::IR_VERSION);
+    println!("  Domain kits   : app/web, game, mesh/CAD (Sculta-Pipe .3mf/.step/.svg), video (.gif/.wav)");
+    Ok(())
+}
+
+fn slugify(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+        } else if !out.ends_with('_') && !out.is_empty() {
+            out.push('_');
+        }
+    }
+    let trimmed = out.trim_matches('_').to_string();
+    if trimmed.is_empty() { "output".into() } else { trimmed }
+}

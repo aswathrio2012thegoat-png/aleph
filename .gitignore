@@ -1,0 +1,32 @@
+# Build artifacts
+/target/
+/dist/
+Cargo.lock.bak
+
+# Ad-hoc generated outputs at repo root
+/*.stl
+/*.3mf
+/*.step
+/*.obj
+/*.gif
+/*.wav
+/ledger.html
+/gear.stl
+
+# Python cache & virtualenvs
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Secrets & local env
+.env
+.env.*
+*.key
+*.pem
+
+# Editors & OS
+.DS_Store
+.vscode/
+.idea/
+*.swp

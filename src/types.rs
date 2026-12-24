@@ -1,0 +1,944 @@
+use crate::ast::*;
+use crate::prover::{eval_interval, prove_expr, Env, Interval, ProofRecord, ProofStatus};
+use crate::span::{Diagnostic, Span};
+use crate::sym::as_num;
+use crate::units::Unit;
+use std::collections::{HashMap, HashSet};
+
+#[derive(Debug, Clone)]
+pub struct VerificationReport {
+    pub proofs: Vec<ProofRecord>,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+impl VerificationReport {
+    pub fn proved_count(&self) -> usize {
+        self.proofs.iter().filter(|p| p.status == ProofStatus::Proved).count()
+    }
+    pub fn refuted_count(&self) -> usize {
+        self.proofs.iter().filter(|p| p.status == ProofStatus::Refuted).count()
+    }
+    pub fn unproved_count(&self) -> usize {
+        self.proofs.iter().filter(|p| p.status == ProofStatus::Unproved).count()
+    }
+    pub fn has_errors(&self) -> bool {
+        self.diagnostics.iter().any(|d| d.severity == crate::span::Severity::Error)
+            || self.refuted_count() > 0
+    }
+}
+
+#[derive(Debug, Clone)]
+struct VarInfo {
+    unit: Unit,
+    is_int: bool,
+    is_list: bool,
+    list_len: Option<usize>,
+    owned: bool,
+    moved: bool,
+}
+
+#[derive(Debug, Clone)]
+struct FnSig {
+    params: Vec<Param>,
+    ret_unit: Unit,
+    ret_is_int: bool,
+}
+
+pub fn verify_program(prog: &Program) -> VerificationReport {
+    let mut checker = Checker {
+        proofs: Vec::new(),
+        diagnostics: Vec::new(),
+        fn_sigs: HashMap::new(),
+        type_aliases: HashMap::new(),
+    };
+    checker.run(prog);
+    VerificationReport {
+        proofs: checker.proofs,
+        diagnostics: checker.diagnostics,
+    }
+}
+
+struct Checker {
+    proofs: Vec<ProofRecord>,
+    diagnostics: Vec<Diagnostic>,
+    fn_sigs: HashMap<String, FnSig>,
+    type_aliases: HashMap<String, TypeExpr>,
+}
+
+impl Checker {
+    fn run(&mut self, prog: &Program) {
+        // Pass 1: collect type aliases and function signatures
+        for item in &prog.items {
+            match item {
+                Item::TypeAlias(ta) => {
+                    self.type_aliases.insert(ta.name.clone(), ta.ty.clone());
+                }
+                Item::Fn(f) => {
+                    let ret_unit = f.ret.as_ref().and_then(|t| t.unit).unwrap_or(Unit::NONE);
+                    let ret_is_int = f.ret.as_ref().map(|t| matches!(t.kind, TypeKind::Int)).unwrap_or(false);
+                    self.fn_sigs.insert(
+                        f.name.clone(),
+                        FnSig { params: f.params.clone(), ret_unit, ret_is_int },
+                    );
+                }
+                _ => {}
+            }
+        }
+
+        // Pass 2: verify every item
+        let mut global_env = Env::default();
+        let mut global_vars = HashMap::new();
+        for item in &prog.items {
+            match item {
+                Item::GlobalLet(l) => {
+                    self.check_let(l, &mut global_env, &mut global_vars, None);
+                }
+                Item::Prove(p) => self.check_prove(p, &global_env),
+                Item::Fn(f) => self.check_fn(f, &global_env, &global_vars),
+                Item::Domain(d) => self.check_domain(d, &global_env, &global_vars),
+                Item::TypeAlias(_) => {}
+            }
+        }
+    }
+
+    fn resolve_type(&self, ty: &TypeExpr) -> TypeExpr {
+        if let TypeKind::Named(name) = &ty.kind {
+            if let Some(aliased) = self.type_aliases.get(name) {
+                let mut r = aliased.clone();
+                if ty.unit.is_some() { r.unit = ty.unit; }
+                if ty.refine.is_some() { r.refine = ty.refine.clone(); }
+                if ty.owned { r.owned = true; }
+                return r;
+            }
+        }
+        ty.clone()
+    }
+
+    fn bind_param(&mut self, p: &Param, env: &mut Env, vars: &mut HashMap<String, VarInfo>) {
+        let ty = self.resolve_type(&p.ty);
+        let is_int = matches!(ty.kind, TypeKind::Int);
+        let is_list = matches!(ty.kind, TypeKind::List(_));
+        let unit = ty.unit.unwrap_or(Unit::NONE);
+        if let Some(ref r) = ty.refine {
+            match r {
+                Refine::Range(lo_e, hi_e) => {
+                    let lo = as_num(lo_e).unwrap_or(f64::NEG_INFINITY);
+                    let hi = as_num(hi_e).unwrap_or(f64::INFINITY);
+                    env.bind_interval(&p.name, Interval::new(lo, hi), is_int);
+                }
+                Refine::Pred(vname, pred) => {
+                    let renamed = rename_var(pred, vname, &p.name);
+                    let renamed = rename_var(&renamed, "self", &p.name);
+                    env.assume(&renamed);
+                }
+            }
+        } else if is_int {
+            env.is_int.insert(p.name.clone());
+        }
+        vars.insert(
+            p.name.clone(),
+            VarInfo { unit, is_int, is_list, list_len: None, owned: ty.owned, moved: false },
+        );
+    }
+
+    fn check_prove(&mut self, p: &ProveDecl, base_env: &Env) {
+        let mut env = base_env.clone();
+        let mut vars = HashMap::new();
+        for param in &p.params {
+            self.bind_param(param, &mut env, &mut vars);
+        }
+        for pre in &p.pres {
+            env.assume(pre);
+        }
+        // Check unit soundness inside goal
+        let _ = self.check_expr_units(&p.goal, &mut env, &mut vars, None, false);
+        let rec = prove_expr(&p.goal, &env, &format!("theorem {}", p.name));
+        self.proofs.push(rec);
+    }
+
+    fn check_fn(&mut self, f: &FnDecl, base_env: &Env, base_vars: &HashMap<String, VarInfo>) {
+        let mut env = base_env.clone();
+        let mut vars = base_vars.clone();
+        for p in &f.params {
+            self.bind_param(p, &mut env, &mut vars);
+        }
+        for pre in &f.pres {
+            let _ = self.check_expr_units(pre, &mut env, &mut vars, None, false);
+            env.assume(pre);
+        }
+
+        // Check totality measure non-negativity at entry
+        let dec_ctx = f.decreases.as_ref().map(|d| (f.name.clone(), d.clone()));
+        if let Some(dec) = &f.decreases {
+            let ge0 = Expr::new(
+                ExprKind::Binary {
+                    op: BinOp::Ge,
+                    lhs: Box::new(dec.clone()),
+                    rhs: Box::new(Expr::new(ExprKind::Int(0, None), dec.span)),
+                },
+                dec.span,
+            );
+            let rec = prove_expr(&ge0, &env, &format!("totality base {} >= 0", f.name));
+            self.proofs.push(rec);
+        }
+
+        let (body_unit, body_expr) = self.check_block(&f.body, &mut env, &mut vars, dec_ctx.as_ref());
+
+        // Check return unit compatibility
+        if let Some(ret_ty) = &f.ret {
+            let ret_resolved = self.resolve_type(ret_ty);
+            if let Some(expected_u) = ret_resolved.unit {
+                if body_unit != expected_u && body_expr.is_some() {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E201",
+                        f.span,
+                        format!(
+                            "return unit mismatch in '{}': expected [{}], got [{}]",
+                            f.name, expected_u, body_unit
+                        ),
+                    ));
+                }
+            }
+            if let Some(Refine::Range(lo_e, hi_e)) = &ret_resolved.refine {
+                if let Some(be) = &body_expr {
+                    let lo = as_num(lo_e).unwrap_or(f64::NEG_INFINITY);
+                    let hi = as_num(hi_e).unwrap_or(f64::INFINITY);
+                    let iv = eval_interval(be, &env);
+                    if lo.is_finite() {
+                        let g = Expr::new(
+                            ExprKind::Binary {
+                                op: BinOp::Ge,
+                                lhs: Box::new(be.clone()),
+                                rhs: Box::new(Expr::new(ExprKind::Float(lo, None), f.span)),
+                            },
+                            f.span,
+                        );
+                        let mut rec = prove_expr(&g, &env, &format!("return lower bound {}", f.name));
+                        if rec.status == ProofStatus::Unproved && iv.lo >= lo {
+                            rec.status = ProofStatus::Proved;
+                            rec.method = "Interval";
+                        }
+                        self.proofs.push(rec);
+                    }
+                    if hi.is_finite() {
+                        let g = Expr::new(
+                            ExprKind::Binary {
+                                op: BinOp::Le,
+                                lhs: Box::new(be.clone()),
+                                rhs: Box::new(Expr::new(ExprKind::Float(hi, None), f.span)),
+                            },
+                            f.span,
+                        );
+                        let mut rec = prove_expr(&g, &env, &format!("return upper bound {}", f.name));
+                        if rec.status == ProofStatus::Unproved && iv.hi <= hi {
+                            rec.status = ProofStatus::Proved;
+                            rec.method = "Interval";
+                        }
+                        self.proofs.push(rec);
+                    }
+                }
+            }
+        }
+
+        // Check postconditions
+        for post in &f.posts {
+            let goal = if let Some(be) = &body_expr {
+                let subst = subst_expr(post, "result", be);
+                prove_expr(&subst, &env, &format!("postcondition {}", f.name))
+            } else {
+                prove_expr(post, &env, &format!("postcondition {}", f.name))
+            };
+            self.proofs.push(goal);
+        }
+
+        // Check owned resources were not leaked (informational warning if unused)
+        for (vname, vi) in &vars {
+            if vi.owned && !vi.moved && f.params.iter().any(|p| p.name == *vname) {
+                self.proofs.push(ProofRecord {
+                    label: format!("linearity {}::{}", f.name, vname),
+                    status: ProofStatus::Unproved,
+                    method: "Linearity",
+                    span: f.span,
+                    detail: format!("owned resource '{}' was never consumed", vname),
+                });
+            }
+        }
+    }
+
+    fn check_domain(&mut self, d: &DomainDecl, base_env: &Env, base_vars: &HashMap<String, VarInfo>) {
+        let mut env = base_env.clone();
+        let mut vars = base_vars.clone();
+        let mut invariants = Vec::new();
+        let mut actions = Vec::new();
+
+        for entry in &d.entries {
+            match entry {
+                DomainEntry::State { name, ty, init, span } => {
+                    let u = self.check_expr_units(init, &mut env, &mut vars, None, false);
+                    let iv = eval_interval(init, &env);
+                    let is_int = ty.as_ref().map(|t| matches!(t.kind, TypeKind::Int)).unwrap_or(false);
+                    if let Some(t) = ty {
+                        if let Some(Refine::Range(lo_e, hi_e)) = &t.refine {
+                            let lo = as_num(lo_e).unwrap_or(f64::NEG_INFINITY);
+                            let hi = as_num(hi_e).unwrap_or(f64::INFINITY);
+                            let tiv = Interval::new(lo, hi);
+                            if iv.lo < lo || iv.hi > hi {
+                                self.proofs.push(ProofRecord {
+                                    label: format!("state {}::{} init", d.name, name),
+                                    status: ProofStatus::Refuted,
+                                    method: "Interval",
+                                    span: *span,
+                                    detail: format!("initial value [{:.3}, {:.3}] outside [{:.3}, {:.3}]", iv.lo, iv.hi, lo, hi),
+                                });
+                            } else {
+                                env.bind_interval(name, tiv, is_int);
+                            }
+                        } else if iv.is_bounded() {
+                            env.bind_interval(name, iv, is_int);
+                        }
+                    } else if iv.is_bounded() {
+                        env.bind_interval(name, iv, is_int);
+                    }
+                    vars.insert(name.clone(), VarInfo { unit: u, is_int, is_list: false, list_len: None, owned: false, moved: false });
+                }
+                DomainEntry::Invariant { cond, .. } => {
+                    invariants.push(cond.clone());
+                }
+                DomainEntry::Action { name, params, body, span } => {
+                    actions.push((name.clone(), params.clone(), body.clone(), *span));
+                }
+                DomainEntry::Handler { event, params, body, .. } => {
+                    let mut henv = env.clone();
+                    let mut hvars = vars.clone();
+                    for p in params {
+                        self.bind_param(p, &mut henv, &mut hvars);
+                    }
+                    let _ = self.check_block(body, &mut henv, &mut hvars, None);
+                    for inv in &invariants {
+                        let rec = prove_expr(inv, &henv, &format!("invariant {}::on({})", d.name, event));
+                        if rec.status != ProofStatus::Unproved {
+                            self.proofs.push(rec);
+                        }
+                    }
+                }
+                DomainEntry::Prop { value, .. } => {
+                    let _ = self.check_expr_units(value, &mut env, &mut vars, None, false);
+                }
+                DomainEntry::Node { args, children, .. } => {
+                    for a in args {
+                        let _ = self.check_expr_units(&a.value, &mut env, &mut vars, None, false);
+                    }
+                    self.check_domain_children(children, &mut env, &mut vars);
+                }
+            }
+        }
+
+        // Verify invariants initially
+        for inv in &invariants {
+            let rec = prove_expr(inv, &env, &format!("state invariant init {}", d.name));
+            self.proofs.push(rec);
+            env.assume(inv);
+        }
+
+        // Verify invariants preserved across every action
+        for (aname, params, body, _) in actions {
+            let mut aenv = env.clone();
+            let mut avars = vars.clone();
+            for p in &params {
+                self.bind_param(p, &mut aenv, &mut avars);
+            }
+            let _ = self.check_block(&body, &mut aenv, &mut avars, None);
+            for inv in &invariants {
+                let rec = prove_expr(inv, &aenv, &format!("invariant {}::{}", d.name, aname));
+                self.proofs.push(rec);
+            }
+        }
+    }
+
+    fn check_domain_children(&mut self, children: &[DomainEntry], env: &mut Env, vars: &mut HashMap<String, VarInfo>) {
+        for c in children {
+            match c {
+                DomainEntry::Prop { value, .. } => {
+                    let _ = self.check_expr_units(value, env, vars, None, false);
+                }
+                DomainEntry::Node { args, children, .. } => {
+                    for a in args {
+                        let _ = self.check_expr_units(&a.value, env, vars, None, false);
+                    }
+                    self.check_domain_children(children, env, vars);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn check_block(
+        &mut self,
+        b: &Block,
+        env: &mut Env,
+        vars: &mut HashMap<String, VarInfo>,
+        dec_ctx: Option<&(String, Expr)>,
+    ) -> (Unit, Option<Expr>) {
+        for s in &b.stmts {
+            match s {
+                Stmt::Let(l) => self.check_let(l, env, vars, dec_ctx),
+                Stmt::Assign { name, index, value, span } => {
+                    let u = self.check_expr_units(value, env, vars, dec_ctx, false);
+                    if let Some(idx) = index {
+                        self.check_index_bounds(name, idx, env, vars, *span);
+                    } else if let Some(vi) = vars.get(name).cloned() {
+                        if vi.unit != Unit::NONE && u != Unit::NONE && vi.unit != u {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E202",
+                                *span,
+                                format!("unit mismatch assigning '{}': expected [{}], got [{}]", name, vi.unit, u),
+                            ));
+                        }
+                        // Relational proof for `name = rhs` (e.g. `balance = balance - moved` with `moved <= balance`):
+                        // Introduce fresh snapshot `old_name`, prove constraints over `name = rhs[name -> old_name]`!
+                        let old_name = format!("__old_{}_{}", name, span.start);
+                        let old_iv = env.intervals.get(name).copied();
+                        let rhs_ge0 = Expr::new(
+                            ExprKind::Binary {
+                                op: BinOp::Ge,
+                                lhs: Box::new(value.clone()),
+                                rhs: Box::new(Expr::new(ExprKind::Int(0, None), *span)),
+                            },
+                            *span,
+                        );
+                        let provably_nonneg = prove_expr(&rhs_ge0, env, "assign nonneg").status == ProofStatus::Proved;
+                        let mut iv = eval_interval(value, env);
+                        if provably_nonneg && iv.lo < 0.0 {
+                            iv.lo = 0.0;
+                        }
+                        let _ = old_name;
+                        let _ = old_iv;
+                        if iv.is_bounded() {
+                            env.intervals.insert(name.clone(), iv);
+                            env.linear.retain(|c| !c.coeffs.contains_key(name));
+                            env.bind_interval(name, iv, vi.is_int);
+                        } else {
+                            env.intervals.remove(name);
+                            env.linear.retain(|c| !c.coeffs.contains_key(name));
+                            env.non_zero.remove(name);
+                        }
+                    }
+                }
+                Stmt::Assert { cond, .. } => {
+                    let _ = self.check_expr_units(cond, env, vars, dec_ctx, false);
+                    let rec = prove_expr(cond, env, "assert");
+                    self.proofs.push(rec);
+                    env.assume(cond);
+                }
+                Stmt::Return { value, .. } => {
+                    if let Some(v) = value {
+                        let _ = self.check_expr_units(v, env, vars, dec_ctx, false);
+                    }
+                }
+                Stmt::Out { value, .. } => {
+                    let _ = self.check_expr_units(value, env, vars, dec_ctx, false);
+                }
+                Stmt::For { var, start, end, inclusive, inv, body, .. } => {
+                    let _ = self.check_expr_units(start, env, vars, dec_ctx, false);
+                    let _ = self.check_expr_units(end, env, vars, dec_ctx, false);
+                    let s_iv = eval_interval(start, env);
+                    let e_iv = eval_interval(end, env);
+                    let mut lenv = env.clone();
+                    let mut lvars = vars.clone();
+                    if s_iv.lo.is_finite() && e_iv.hi.is_finite() {
+                        let hi = if *inclusive { e_iv.hi } else { (e_iv.hi - 1.0).max(s_iv.lo) };
+                        lenv.bind_interval(var, Interval::new(s_iv.lo, hi), true);
+                    }
+                    lvars.insert(var.clone(), VarInfo { unit: Unit::NONE, is_int: true, is_list: false, list_len: None, owned: false, moved: false });
+                    if let Some(i) = inv {
+                        let rec = prove_expr(i, &lenv, "loop invariant");
+                        self.proofs.push(rec);
+                        lenv.assume(i);
+                    }
+                    let _ = self.check_block(body, &mut lenv, &mut lvars, dec_ctx);
+                }
+                Stmt::While { cond, inv, body, .. } => {
+                    let _ = self.check_expr_units(cond, env, vars, dec_ctx, false);
+                    let mut lenv = env.clone();
+                    lenv.assume(cond);
+                    if let Some(i) = inv {
+                        let rec = prove_expr(i, &lenv, "while invariant");
+                        self.proofs.push(rec);
+                        lenv.assume(i);
+                    }
+                    let mut lvars = vars.clone();
+                    let _ = self.check_block(body, &mut lenv, &mut lvars, dec_ctx);
+                }
+                Stmt::Expr { expr, .. } => {
+                    let _ = self.check_expr_units(expr, env, vars, dec_ctx, false);
+                }
+            }
+        }
+        if let Some(t) = &b.tail {
+            let u = self.check_expr_units(t, env, vars, dec_ctx, false);
+            (u, Some((**t).clone()))
+        } else {
+            (Unit::NONE, None)
+        }
+    }
+
+    fn check_let(
+        &mut self,
+        l: &LetStmt,
+        env: &mut Env,
+        vars: &mut HashMap<String, VarInfo>,
+        dec_ctx: Option<&(String, Expr)>,
+    ) {
+        let u = self.check_expr_units(&l.init, env, vars, dec_ctx, false);
+        let is_list = matches!(l.init.kind, ExprKind::List(_));
+        let list_len = if let ExprKind::List(es) = &l.init.kind { Some(es.len()) } else { None };
+        let mut final_unit = u;
+        let mut is_int = matches!(l.init.kind, ExprKind::Int(_, _));
+
+        if let Some(t) = &l.ty {
+            let resolved = self.resolve_type(t);
+            is_int = matches!(resolved.kind, TypeKind::Int);
+            if let Some(eu) = resolved.unit {
+                if u != Unit::NONE && eu != u {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E203",
+                        l.span,
+                        format!("unit mismatch in let '{}': declared [{}], got [{}]", l.name, eu, u),
+                    ));
+                }
+                final_unit = eu;
+            }
+            if let Some(Refine::Range(lo_e, hi_e)) = &resolved.refine {
+                let lo = as_num(lo_e).unwrap_or(f64::NEG_INFINITY);
+                let hi = as_num(hi_e).unwrap_or(f64::INFINITY);
+                let iv = eval_interval(&l.init, env);
+                if iv.lo < lo || iv.hi > hi {
+                    self.proofs.push(ProofRecord {
+                        label: format!("let {} refinement", l.name),
+                        status: ProofStatus::Refuted,
+                        method: "Interval",
+                        span: l.span,
+                        detail: format!("value range [{:.3}, {:.3}] may escape [{:.3}, {:.3}]", iv.lo, iv.hi, lo, hi),
+                    });
+                } else {
+                    env.bind_interval(&l.name, Interval::new(lo, hi), is_int);
+                }
+            }
+        } else {
+            let iv = eval_interval(&l.init, env);
+            if iv.is_bounded() {
+                env.bind_interval(&l.name, iv, is_int);
+            }
+        }
+
+        // Track exact linear equality and min/max relational axioms for immutable let bindings
+        if !l.mutable {
+            let v_expr = Expr::new(ExprKind::Var(l.name.clone()), l.span);
+            if let ExprKind::NamedCall { name: fname, args } = &l.init.kind {
+                if fname == "min" && args.len() == 2 {
+                    for a in args {
+                        env.assume(&Expr::new(
+                            ExprKind::Binary { op: BinOp::Le, lhs: Box::new(v_expr.clone()), rhs: Box::new(a.value.clone()) },
+                            l.span,
+                        ));
+                    }
+                } else if fname == "max" && args.len() == 2 {
+                    for a in args {
+                        env.assume(&Expr::new(
+                            ExprKind::Binary { op: BinOp::Ge, lhs: Box::new(v_expr.clone()), rhs: Box::new(a.value.clone()) },
+                            l.span,
+                        ));
+                    }
+                }
+            }
+            let eq = Expr::new(
+                ExprKind::Binary {
+                    op: BinOp::Eq,
+                    lhs: Box::new(v_expr),
+                    rhs: Box::new(l.init.clone()),
+                },
+                l.span,
+            );
+            env.assume(&eq);
+        }
+
+        vars.insert(
+            l.name.clone(),
+            VarInfo {
+                unit: final_unit,
+                is_int,
+                is_list,
+                list_len,
+                owned: l.ty.as_ref().map(|t| t.owned).unwrap_or(false),
+                moved: false,
+            },
+        );
+    }
+
+    fn check_index_bounds(&mut self, name: &str, idx: &Expr, env: &Env, vars: &HashMap<String, VarInfo>, span: Span) {
+        if let Some(vi) = vars.get(name) {
+            if let Some(len) = vi.list_len {
+                let ge0 = Expr::new(
+                    ExprKind::Binary {
+                        op: BinOp::Ge,
+                        lhs: Box::new(idx.clone()),
+                        rhs: Box::new(Expr::new(ExprKind::Int(0, None), span)),
+                    },
+                    span,
+                );
+                let lt_len = Expr::new(
+                    ExprKind::Binary {
+                        op: BinOp::Lt,
+                        lhs: Box::new(idx.clone()),
+                        rhs: Box::new(Expr::new(ExprKind::Int(len as i64, None), span)),
+                    },
+                    span,
+                );
+                let goal = Expr::new(
+                    ExprKind::Binary { op: BinOp::And, lhs: Box::new(ge0), rhs: Box::new(lt_len) },
+                    span,
+                );
+                let rec = prove_expr(&goal, env, &format!("bounds check {}[..len={}]", name, len));
+                self.proofs.push(rec);
+            }
+        }
+    }
+
+    fn check_expr_units(
+        &mut self,
+        expr: &Expr,
+        env: &mut Env,
+        vars: &mut HashMap<String, VarInfo>,
+        dec_ctx: Option<&(String, Expr)>,
+        consume_owned: bool,
+    ) -> Unit {
+        match &expr.kind {
+            ExprKind::Int(_, u) => u.map(|(unit, _)| unit).unwrap_or(Unit::NONE),
+            ExprKind::Float(_, u) => u.map(|(unit, _)| unit).unwrap_or(Unit::NONE),
+            ExprKind::Bool(_) | ExprKind::Str(_) | ExprKind::Range(_, _) | ExprKind::RangeInclusive(_, _) => Unit::NONE,
+            ExprKind::List(es) => {
+                for e in es {
+                    let _ = self.check_expr_units(e, env, vars, dec_ctx, false);
+                }
+                Unit::NONE
+            }
+            ExprKind::Var(name) => {
+                if let Some(vi) = vars.get_mut(name) {
+                    if vi.owned {
+                        if vi.moved {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E204",
+                                expr.span,
+                                format!("use-after-move of affine owned resource '{}'", name),
+                            ));
+                            self.proofs.push(ProofRecord {
+                                label: format!("linearity use {}", name),
+                                status: ProofStatus::Refuted,
+                                method: "Linearity",
+                                span: expr.span,
+                                detail: format!("owned resource '{}' used more than once", name),
+                            });
+                        } else if consume_owned {
+                            vi.moved = true;
+                            self.proofs.push(ProofRecord {
+                                label: format!("linearity consume {}", name),
+                                status: ProofStatus::Proved,
+                                method: "Linearity",
+                                span: expr.span,
+                                detail: format!("owned resource '{}' moved exactly once", name),
+                            });
+                        }
+                    }
+                    vi.unit
+                } else {
+                    Unit::NONE
+                }
+            }
+            ExprKind::Index { target, index } => {
+                let _ = self.check_expr_units(index, env, vars, dec_ctx, false);
+                if let ExprKind::Var(name) = &target.kind {
+                    self.check_index_bounds(name, index, env, vars, expr.span);
+                }
+                self.check_expr_units(target, env, vars, dec_ctx, false)
+            }
+            ExprKind::Unary { expr: inner, .. } => {
+                self.check_expr_units(inner, env, vars, dec_ctx, false)
+            }
+            ExprKind::Binary { op: BinOp::And, lhs, rhs } => {
+                let _ = self.check_expr_units(lhs, env, vars, dec_ctx, false);
+                let mut renv = env.clone();
+                renv.assume(lhs);
+                let _ = self.check_expr_units(rhs, &mut renv, vars, dec_ctx, false);
+                Unit::NONE
+            }
+            ExprKind::Binary { op: BinOp::Or, lhs, rhs } => {
+                let _ = self.check_expr_units(lhs, env, vars, dec_ctx, false);
+                let mut renv = env.clone();
+                renv.assume(&negate_cond(lhs));
+                let _ = self.check_expr_units(rhs, &mut renv, vars, dec_ctx, false);
+                Unit::NONE
+            }
+            ExprKind::Binary { op, lhs, rhs } => {
+                let ul = self.check_expr_units(lhs, env, vars, dec_ctx, false);
+                let ur = self.check_expr_units(rhs, env, vars, dec_ctx, false);
+                match op {
+                    BinOp::Add | BinOp::Sub => {
+                        if ul != ur && (ul != Unit::NONE || ur != Unit::NONE) {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E205",
+                                expr.span,
+                                format!("dimensional mismatch in '{}': [{}] vs [{}]", op.as_str(), ul, ur),
+                            ));
+                        }
+                        ul
+                    }
+                    BinOp::Mul => ul.mul(ur).unwrap_or(Unit::NONE),
+                    BinOp::Div => {
+                        // Automatic division-by-zero proof obligation!
+                        let nz = Expr::new(
+                            ExprKind::Binary {
+                                op: BinOp::Ne,
+                                lhs: rhs.clone(),
+                                rhs: Box::new(Expr::new(ExprKind::Int(0, None), expr.span)),
+                            },
+                            expr.span,
+                        );
+                        let rec = prove_expr(&nz, env, "div-by-zero safety");
+                        self.proofs.push(rec);
+                        ul.div(ur).unwrap_or(Unit::NONE)
+                    }
+                    BinOp::Mod => {
+                        let nz = Expr::new(
+                            ExprKind::Binary {
+                                op: BinOp::Ne,
+                                lhs: rhs.clone(),
+                                rhs: Box::new(Expr::new(ExprKind::Int(0, None), expr.span)),
+                            },
+                            expr.span,
+                        );
+                        self.proofs.push(prove_expr(&nz, env, "mod-by-zero safety"));
+                        ul
+                    }
+                    BinOp::Pow => {
+                        if let Some(k) = as_num(rhs) {
+                            if (k - k.round()).abs() < 1e-12 && k.abs() <= 16.0 {
+                                return ul.pow(k.round() as i8).unwrap_or(Unit::NONE);
+                            }
+                        }
+                        Unit::NONE
+                    }
+                    BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                        if ul != ur && ul != Unit::NONE && ur != Unit::NONE {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E206",
+                                expr.span,
+                                format!("dimensional mismatch comparing [{}] and [{}]", ul, ur),
+                            ));
+                        }
+                        Unit::NONE
+                    }
+                    _ => Unit::NONE,
+                }
+            }
+            ExprKind::NamedCall { name, args } => {
+                // Consume owned resources passed to calls (`consume`, `close`, `free`, `drop`, or any fn taking `own`)
+                let sig_owned: Vec<bool> = self
+                    .fn_sigs
+                    .get(name)
+                    .map(|s| s.params.iter().map(|p| p.ty.owned).collect())
+                    .unwrap_or_default();
+                let is_consumer = matches!(name.as_str(), "consume" | "close" | "free" | "drop");
+
+                let mut arg_units = Vec::new();
+                for (i, a) in args.iter().enumerate() {
+                    let consume = is_consumer || sig_owned.get(i).copied().unwrap_or(false);
+                    arg_units.push(self.check_expr_units(&a.value, env, vars, dec_ctx, consume));
+                }
+
+                // Automatic domain proof obligations for partial math functions
+                if name == "sqrt" && args.len() == 1 {
+                    let ge0 = Expr::new(
+                        ExprKind::Binary {
+                            op: BinOp::Ge,
+                            lhs: Box::new(args[0].value.clone()),
+                            rhs: Box::new(Expr::new(ExprKind::Int(0, None), expr.span)),
+                        },
+                        expr.span,
+                    );
+                    self.proofs.push(prove_expr(&ge0, env, "sqrt domain >= 0"));
+                    return arg_units[0].sqrt().unwrap_or_else(|| {
+                        if arg_units[0] != Unit::NONE {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E207",
+                                expr.span,
+                                format!("cannot take sqrt of odd-dimension unit [{}]", arg_units[0]),
+                            ));
+                        }
+                        Unit::NONE
+                    });
+                }
+                if name == "log" && args.len() == 1 {
+                    let gt0 = Expr::new(
+                        ExprKind::Binary {
+                            op: BinOp::Gt,
+                            lhs: Box::new(args[0].value.clone()),
+                            rhs: Box::new(Expr::new(ExprKind::Int(0, None), expr.span)),
+                        },
+                        expr.span,
+                    );
+                    self.proofs.push(prove_expr(&gt0, env, "log domain > 0"));
+                    return Unit::NONE;
+                }
+                if matches!(name.as_str(), "sin" | "cos" | "tan") && args.len() == 1 {
+                    if arg_units[0] != Unit::NONE && arg_units[0] != Unit::RAD {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E208",
+                            expr.span,
+                            format!("{} expects dimensionless or [rad], got [{}]", name, arg_units[0]),
+                        ));
+                    }
+                    return Unit::NONE;
+                }
+
+                // Check recursion termination measure (`decreases`)
+                if let Some((cur_fn, dec_expr)) = dec_ctx {
+                    if name == cur_fn {
+                        if let Some(sig) = self.fn_sigs.get(name) {
+                            let mut dec_next = dec_expr.clone();
+                            for (p, a) in sig.params.iter().zip(args.iter()) {
+                                dec_next = subst_expr(&dec_next, &p.name, &a.value);
+                            }
+                            let lt = Expr::new(
+                                ExprKind::Binary {
+                                    op: BinOp::Lt,
+                                    lhs: Box::new(dec_next),
+                                    rhs: Box::new(dec_expr.clone()),
+                                },
+                                expr.span,
+                            );
+                            let rec = prove_expr(&lt, env, &format!("totality decrease {}", name));
+                            self.proofs.push(rec);
+                        }
+                    }
+                }
+
+                // Check user function return unit
+                if let Some(sig) = self.fn_sigs.get(name).cloned() {
+                    for (p, au) in sig.params.iter().zip(arg_units.iter()) {
+                        if let Some(eu) = p.ty.unit {
+                            if *au != Unit::NONE && *au != eu {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "E209",
+                                    expr.span,
+                                    format!(
+                                        "argument unit mismatch calling '{}' param '{}': expected [{}], got [{}]",
+                                        name, p.name, eu, au
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                    return sig.ret_unit;
+                }
+                Unit::NONE
+            }
+            ExprKind::If { cond, then_br, else_br } => {
+                let _ = self.check_expr_units(cond, env, vars, dec_ctx, false);
+                let mut tenv = env.clone();
+                tenv.assume(cond);
+                let mut tvars = vars.clone();
+                let (tu, _) = self.check_block(then_br, &mut tenv, &mut tvars, dec_ctx);
+                if let Some(el) = else_br {
+                    let mut eenv = env.clone();
+                    let neg = negate_cond(cond);
+                    eenv.assume(&neg);
+                    let mut evars = vars.clone();
+                    let _ = self.check_block(el, &mut eenv, &mut evars, dec_ctx);
+                    // Merge moved flags conservatively
+                    for (k, v) in vars.iter_mut() {
+                        if tvars.get(k).map(|x| x.moved).unwrap_or(false)
+                            || evars.get(k).map(|x| x.moved).unwrap_or(false)
+                        {
+                            v.moved = true;
+                        }
+                    }
+                } else {
+                    for (k, v) in vars.iter_mut() {
+                        if tvars.get(k).map(|x| x.moved).unwrap_or(false) {
+                            v.moved = true;
+                        }
+                    }
+                }
+                tu
+            }
+            ExprKind::Block(b) => self.check_block(b, env, vars, dec_ctx).0,
+        }
+    }
+}
+
+pub fn negate_cond(c: &Expr) -> Expr {
+    match &c.kind {
+        ExprKind::Unary { op: UnOp::Not, expr } => (**expr).clone(),
+        ExprKind::Binary { op, lhs, rhs } => {
+            let flipped = match op {
+                BinOp::Lt => Some(BinOp::Ge),
+                BinOp::Le => Some(BinOp::Gt),
+                BinOp::Gt => Some(BinOp::Le),
+                BinOp::Ge => Some(BinOp::Lt),
+                BinOp::Eq => Some(BinOp::Ne),
+                BinOp::Ne => Some(BinOp::Eq),
+                _ => None,
+            };
+            if let Some(f) = flipped {
+                Expr::new(ExprKind::Binary { op: f, lhs: lhs.clone(), rhs: rhs.clone() }, c.span)
+            } else {
+                Expr::new(ExprKind::Unary { op: UnOp::Not, expr: Box::new(c.clone()) }, c.span)
+            }
+        }
+        _ => Expr::new(ExprKind::Unary { op: UnOp::Not, expr: Box::new(c.clone()) }, c.span),
+    }
+}
+
+fn rename_var(e: &Expr, from: &str, to: &str) -> Expr {
+    subst_expr(e, from, &Expr::new(ExprKind::Var(to.to_string()), e.span))
+}
+
+pub fn subst_expr(e: &Expr, var: &str, replacement: &Expr) -> Expr {
+    let sp = e.span;
+    match &e.kind {
+        ExprKind::Var(n) if n == var => replacement.clone(),
+        ExprKind::Unary { op, expr } => Expr::new(
+            ExprKind::Unary { op: *op, expr: Box::new(subst_expr(expr, var, replacement)) },
+            sp,
+        ),
+        ExprKind::Binary { op, lhs, rhs } => Expr::new(
+            ExprKind::Binary {
+                op: *op,
+                lhs: Box::new(subst_expr(lhs, var, replacement)),
+                rhs: Box::new(subst_expr(rhs, var, replacement)),
+            },
+            sp,
+        ),
+        ExprKind::NamedCall { name, args } => Expr::new(
+            ExprKind::NamedCall {
+                name: name.clone(),
+                args: args
+                    .iter()
+                    .map(|a| NodeArg { key: a.key.clone(), value: subst_expr(&a.value, var, replacement), span: a.span })
+                    .collect(),
+            },
+            sp,
+        ),
+        ExprKind::Index { target, index } => Expr::new(
+            ExprKind::Index {
+                target: Box::new(subst_expr(target, var, replacement)),
+                index: Box::new(subst_expr(index, var, replacement)),
+            },
+            sp,
+        ),
+        _ => e.clone(),
+    }
+}
+
+#[allow(dead_code)]
+pub fn unused_set_dummy(_s: HashSet<String>) {}

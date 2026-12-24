@@ -1,0 +1,25 @@
+# MCP Server & Universal Agent Plugin (`docs/MCP_PLUGIN.md`)
+
+`aleph mcp` implements the **Model Context Protocol (MCP)** over stdio using newline-delimited JSON-RPC 2.0 (supporting protocol versions `2024-11-05` and `2025-03-26`) with **zero external dependencies**.
+
+## Exposed Capabilities
+- **12 Tools** (`tools/list`, `tools/call`): `aleph_check`, `aleph_prove`, `aleph_run`, `aleph_distill`, `aleph_ir`, `aleph_pack`, `aleph_unpack`, `aleph_math`, `aleph_logic`, `aleph_cad_inspect`, `aleph_build`, `aleph_audit`.
+- **3 Resources** (`resources/list`, `resources/read`): `aleph://spec/language`, `aleph://spec/ir1`, `aleph://audit`.
+- **2 Prompts** (`prompts/list`, `prompts/get`): `aleph_write_verified`, `aleph_cad_design`.
+
+## Example JSON-RPC Session
+```bash
+printf '%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}' \
+  '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"aleph_logic","arguments":{"op":"sat","formula":"(a | b) & (!a | c) & (!b | !c)"}}}' \
+  | ./target/release/aleph mcp
+```
+
+## Non-MCP Agents (OpenAI, Anthropic, Gemini, HTTP/OpenAPI)
+- Use pre-generated schemas in [../plugin/schemas/](../plugin/schemas/) (`openai_tools.json`, `anthropic_tools.json`, `gemini_tools.json`, `openapi.json`).
+- Start the zero-dependency REST/OpenAPI 3.1 server:
+  ```bash
+  python3 plugin/adapters/aleph_plugin.py serve --port 8765
+  ```
+- Inspect live schema at `http://127.0.0.1:8765/openapi.json` and call tools via `POST /tools/<tool_name>`.
