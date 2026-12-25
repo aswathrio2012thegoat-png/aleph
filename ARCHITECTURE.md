@@ -1,6 +1,8 @@
-# ALEPH Architecture & v0.4.0 Audit
+# ALEPH Architecture & Audit (`v0.6.0` current; `v0.4.0` baseline below)
 
-## Core Footprint & Target Verification
+> **v0.6.0 Current State:** Release binary is **`1,230,176 bytes` (`1.173 MiB` / `1.230 MB` decimal, `12.3%` of `10.00 MB` budget)** with **0 external Rust crates** and **`44 passed; 0 failed`** (`cargo test`, incl. `src/tests_adversarial.rs`). Includes built-in MCP server (`src/mcp.rs`), zero-dep JSON codec (`src/json.rs`), zero-tolerance sound prover (`Interval` outward rounding, exact `strict` Fourier-Motzkin, exact `i128` dyadic discriminant), checked `i64`/`BigInt` VM, early-return postconditions, inductive loop invariants + havoc, unit-scaled refinements, BFS half-edge CAD winding (`0` flipped edges), XSS-escaped HTML emitters, sandboxed `aleph_build`, and authenticated HTTP adapter. See [CHANGELOG.md](CHANGELOG.md) and [README.md](README.md).
+
+## Historical v0.4.0 Core Footprint & Target Verification
 
 - **Release binary:** `967,328 bytes` (`944.66 KB` / **`0.923 MB`**) — **`PASS` against the `10.00 MB` core target (`9.2%` of budget used)**.
 - **External dependencies:** `0` crates (`[dependencies]` empty in [Cargo.toml](file:///home/antigravity/aleph/Cargo.toml); pure Rust `std`).

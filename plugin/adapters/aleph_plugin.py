@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Universal Python Adapter & Zero-Dependency HTTP/OpenAPI Bridge for ALEPH v0.5.0.
+Universal Python Adapter & Zero-Dependency HTTP/OpenAPI Bridge for ALEPH v0.6.0.
 
 Works with:
   - OpenAI / OpenRouter / Groq / Together / vLLM / Ollama function calling
@@ -9,7 +9,7 @@ Works with:
   - LangChain / CrewAI / AutoGen / custom Python agent loops
   - Any HTTP/REST agent or OpenAPI 3.1 client (`python3 aleph_plugin.py serve --port 8765`)
 
-Requires only Python 3.9+ stdlib and the `aleph` binary (<1 MB, zero external deps).
+Requires only Python 3.9+ stdlib and the `aleph` binary (~1.23 MB decimal / 1.17 MiB, zero external deps).
 """
 
 from __future__ import annotations

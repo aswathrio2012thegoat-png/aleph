@@ -9,7 +9,7 @@ BIN_DST="${HOME}/.local/bin/aleph"
 SKILL_DST="${HOME}/.agents/skills/aleph"
 
 if [[ ! -x "${REPO_DIR}/target/release/aleph" ]]; then
-  echo "Building ALEPH release binary (<1 MB, zero external deps)..."
+  echo "Building ALEPH release binary (~1.23 MB, zero external deps)..."
   (cd "${REPO_DIR}" && cargo build --release)
 fi
 
