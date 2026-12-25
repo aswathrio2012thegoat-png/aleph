@@ -81,6 +81,7 @@ impl fmt::Display for Value {
 #[derive(Debug, Clone)]
 enum Op {
     Push(Value),
+    PushInt(i64),
     Load(usize),
     Store(usize),
     LoadGlobal(String),
@@ -93,6 +94,7 @@ enum Op {
     Bin(BinOp),
     Jump(usize),
     JumpIfFalse(usize),
+    CallUser(usize, usize),
     Call(String, usize),
     Out,
     Assert(Option<String>),
@@ -102,24 +104,27 @@ enum Op {
 
 #[derive(Debug, Clone)]
 struct CompiledFn {
+    name: String,
     params: Vec<String>,
     param_bounds: Vec<(Option<f64>, Option<f64>)>,
+    has_param_bounds: bool,
     locals_count: usize,
     code: Vec<Op>,
 }
 
-struct Compiler {
+struct Compiler<'a> {
     locals: HashMap<String, usize>,
+    fn_indices: &'a HashMap<String, usize>,
     code: Vec<Op>,
 }
 
-impl Compiler {
-    fn new(params: &[Param]) -> Self {
+impl<'a> Compiler<'a> {
+    fn new(params: &[Param], fn_indices: &'a HashMap<String, usize>) -> Self {
         let mut locals = HashMap::new();
         for (i, p) in params.iter().enumerate() {
             locals.insert(p.name.clone(), i);
         }
-        Self { locals, code: Vec::new() }
+        Self { locals, fn_indices, code: Vec::new() }
     }
 
     fn alloc_local(&mut self, name: &str) -> usize {
@@ -205,7 +210,7 @@ impl Compiler {
                 self.compile_block(body, false);
 
                 self.code.push(Op::Load(slot));
-                self.code.push(Op::Push(Value::Num(1.0)));
+                self.code.push(Op::PushInt(1));
                 self.code.push(Op::Bin(BinOp::Add));
                 self.code.push(Op::Store(slot));
                 self.code.push(Op::Jump(loop_top));
@@ -234,10 +239,10 @@ impl Compiler {
             ExprKind::Int(v, u) => {
                 if let Some((_, scale)) = u {
                     if *scale == 1.0 {
-                        self.code.push(Op::Push(Value::Int(*v)));
+                        self.code.push(Op::PushInt(*v));
                     } else if scale.fract() == 0.0 && *scale >= 1.0 && *scale <= 1e9 {
                         if let Some(sv) = v.checked_mul(*scale as i64) {
-                            self.code.push(Op::Push(Value::Int(sv)));
+                            self.code.push(Op::PushInt(sv));
                         } else {
                             self.code.push(Op::Push(Value::Num((*v as f64) * scale)));
                         }
@@ -245,7 +250,7 @@ impl Compiler {
                         self.code.push(Op::Push(Value::Num((*v as f64) * scale)));
                     }
                 } else {
-                    self.code.push(Op::Push(Value::Int(*v)));
+                    self.code.push(Op::PushInt(*v));
                 }
             }
             ExprKind::Float(v, u) => {
@@ -320,7 +325,11 @@ impl Compiler {
                 for a in args {
                     self.compile_expr(&a.value);
                 }
-                self.code.push(Op::Call(name.clone(), args.len()));
+                if let Some(&fn_idx) = self.fn_indices.get(name) {
+                    self.code.push(Op::CallUser(fn_idx, args.len()));
+                } else {
+                    self.code.push(Op::Call(name.clone(), args.len()));
+                }
             }
             ExprKind::If { cond, then_br, else_br } => {
                 self.compile_expr(cond);
@@ -365,18 +374,25 @@ pub fn max_step_budget() -> usize {
 }
 
 pub fn run_program(prog: &Program) -> Result<VmResult, String> {
-    let mut fns: HashMap<String, CompiledFn> = HashMap::new();
-    let mut globals: HashMap<String, Value> = HashMap::new();
-    let mut outputs: Vec<String> = Vec::new();
-    let mut steps = 0usize;
-    let max_steps = max_step_budget();
-
+    let mut fn_indices: HashMap<String, usize> = HashMap::new();
+    let mut fn_decls: Vec<&FnDecl> = Vec::new();
     for item in &prog.items {
         if let Item::Fn(f) = item {
-            let mut c = Compiler::new(&f.params);
-            c.compile_block(&f.body, true);
-            c.code.push(Op::Return);
-            let param_bounds = f.params.iter().map(|p| {
+            let idx = fn_decls.len();
+            fn_indices.insert(f.name.clone(), idx);
+            fn_decls.push(f);
+        }
+    }
+
+    let mut fns: Vec<CompiledFn> = Vec::with_capacity(fn_decls.len() + 1);
+    for f in &fn_decls {
+        let mut c = Compiler::new(&f.params, &fn_indices);
+        c.compile_block(&f.body, true);
+        c.code.push(Op::Return);
+        let param_bounds: Vec<(Option<f64>, Option<f64>)> = f
+            .params
+            .iter()
+            .map(|p| {
                 let s = p.ty.unit_scale.unwrap_or(1.0);
                 match &p.ty.refine {
                     Some(Refine::Range(lo_e, hi_e)) => {
@@ -386,31 +402,53 @@ pub fn run_program(prog: &Program) -> Result<VmResult, String> {
                     }
                     _ => (None, None),
                 }
-            }).collect();
-            fns.insert(
-                f.name.clone(),
-                CompiledFn {
-                    params: f.params.iter().map(|p| p.name.clone()).collect(),
-                    param_bounds,
-                    locals_count: c.locals.len(),
-                    code: c.code,
-                },
-            );
-        }
+            })
+            .collect();
+        let has_param_bounds = param_bounds.iter().any(|(lo, hi)| lo.is_some() || hi.is_some());
+        fns.push(CompiledFn {
+            name: f.name.clone(),
+            params: f.params.iter().map(|p| p.name.clone()).collect(),
+            param_bounds,
+            has_param_bounds,
+            locals_count: c.locals.len(),
+            code: c.code,
+        });
     }
+
+    let mut globals: HashMap<String, Value> = HashMap::new();
+    let mut outputs: Vec<String> = Vec::new();
+    let mut steps = 0usize;
+    let max_steps = max_step_budget();
+    let mut stack: Vec<Value> = Vec::with_capacity(256);
+    let mut locals: Vec<Value> = Vec::with_capacity(512);
+    let mut frames: Vec<Frame> = Vec::with_capacity(64);
 
     for item in &prog.items {
         if let Item::GlobalLet(l) = item {
-            let mut c = Compiler::new(&[]);
+            let mut c = Compiler::new(&[], &fn_indices);
             c.compile_expr(&l.init);
             c.code.push(Op::Return);
-            let cf = CompiledFn {
+            let tmp_idx = fns.len();
+            fns.push(CompiledFn {
+                name: format!("__global_{}", l.name),
                 params: Vec::new(),
                 param_bounds: Vec::new(),
+                has_param_bounds: false,
                 locals_count: c.locals.len(),
                 code: c.code,
-            };
-            let v = exec_fn(&cf, &[], &fns, &mut globals, &mut outputs, &mut steps, max_steps, 0)?;
+            });
+            let v = exec_entry(
+                tmp_idx,
+                &fns,
+                &mut globals,
+                &mut outputs,
+                &mut steps,
+                max_steps,
+                &mut stack,
+                &mut locals,
+                &mut frames,
+            )?;
+            fns.pop();
             if l.is_out {
                 outputs.push(format!("{}", v));
             }
@@ -418,8 +456,18 @@ pub fn run_program(prog: &Program) -> Result<VmResult, String> {
         }
     }
 
-    let val = if let Some(main_fn) = fns.get("main") {
-        exec_fn(main_fn, &[], &fns, &mut globals, &mut outputs, &mut steps, max_steps, 0)?
+    let val = if let Some(&main_idx) = fn_indices.get("main") {
+        exec_entry(
+            main_idx,
+            &fns,
+            &mut globals,
+            &mut outputs,
+            &mut steps,
+            max_steps,
+            &mut stack,
+            &mut locals,
+            &mut frames,
+        )?
     } else {
         Value::Void
     };
@@ -427,20 +475,14 @@ pub fn run_program(prog: &Program) -> Result<VmResult, String> {
     Ok(VmResult { value: val, outputs, instructions_executed: steps })
 }
 
-fn exec_fn(
-    f: &CompiledFn,
-    args: &[Value],
-    fns: &HashMap<String, CompiledFn>,
-    globals: &mut HashMap<String, Value>,
-    outputs: &mut Vec<String>,
-    steps: &mut usize,
-    max_steps: usize,
-    depth: usize,
-) -> Result<Value, String> {
-    if depth > 256 {
-        return Err("recursion depth limit exceeded".into());
-    }
-    let mut locals = vec![Value::Void; f.locals_count];
+struct Frame {
+    fn_idx: usize,
+    ip: usize,
+    bp: usize,
+    sp: usize,
+}
+
+fn check_param_bounds(f: &CompiledFn, args: &[Value]) -> Result<(), String> {
     for (i, a) in args.iter().enumerate() {
         if let Some((lo_opt, hi_opt)) = f.param_bounds.get(i) {
             if lo_opt.is_some() || hi_opt.is_some() {
@@ -457,26 +499,62 @@ fn exec_fn(
                 }
             }
         }
-        if i < locals.len() {
-            locals[i] = a.clone();
-        }
     }
-    let mut stack: Vec<Value> = Vec::new();
-    let mut ip = 0usize;
+    Ok(())
+}
 
-    while ip < f.code.len() {
+#[allow(clippy::too_many_arguments)]
+fn exec_entry(
+    entry_idx: usize,
+    fns: &[CompiledFn],
+    globals: &mut HashMap<String, Value>,
+    outputs: &mut Vec<String>,
+    steps: &mut usize,
+    max_steps: usize,
+    stack: &mut Vec<Value>,
+    locals: &mut Vec<Value>,
+    frames: &mut Vec<Frame>,
+) -> Result<Value, String> {
+    stack.clear();
+    locals.clear();
+    frames.clear();
+
+    let mut cur_fn = entry_idx;
+    let mut ip = 0usize;
+    let mut bp = 0usize;
+    let mut sp = 0usize;
+    locals.resize(fns[cur_fn].locals_count, Value::Void);
+    let mut code: &[Op] = &fns[cur_fn].code;
+
+    loop {
+        if ip >= code.len() {
+            let rv = Value::Void;
+            locals.truncate(bp);
+            stack.truncate(sp);
+            if let Some(caller) = frames.pop() {
+                cur_fn = caller.fn_idx;
+                ip = caller.ip;
+                bp = caller.bp;
+                sp = caller.sp;
+                code = &fns[cur_fn].code;
+                stack.push(rv);
+                continue;
+            }
+            return Ok(rv);
+        }
         *steps += 1;
         if *steps > max_steps {
             return Err(format!("execution step budget exceeded ({})", max_steps));
         }
-        let op = &f.code[ip];
+        let op = &code[ip];
         ip += 1;
         match op {
+            Op::PushInt(v) => stack.push(Value::Int(*v)),
             Op::Push(v) => stack.push(v.clone()),
-            Op::Load(i) => stack.push(locals[*i].clone()),
+            Op::Load(i) => stack.push(locals[bp + *i].clone()),
             Op::Store(i) => {
                 let v = stack.pop().ok_or("stack underflow")?;
-                locals[*i] = v;
+                locals[bp + *i] = v;
             }
             Op::LoadGlobal(n) => {
                 let v = globals.get(n).cloned().ok_or_else(|| format!("undefined variable '{}'", n))?;
@@ -490,11 +568,8 @@ fn exec_fn(
                 if *k > 100_000 {
                     return Err(format!("list literal too large ({} > 100000)", k));
                 }
-                let mut elems = Vec::with_capacity(*k);
-                for _ in 0..*k {
-                    elems.push(stack.pop().ok_or("stack underflow")?);
-                }
-                elems.reverse();
+                let start = stack.len().checked_sub(*k).ok_or("stack underflow")?;
+                let elems: Vec<Value> = stack.drain(start..).collect();
                 stack.push(Value::List(elems));
             }
             Op::IndexGet => {
@@ -513,7 +588,7 @@ fn exec_fn(
             Op::IndexSet(slot) => {
                 let val = stack.pop().ok_or("stack underflow")?;
                 let idx = stack.pop().ok_or("stack underflow")?.as_i128()?;
-                match &mut locals[*slot] {
+                match &mut locals[bp + *slot] {
                     Value::List(vs) => {
                         if idx < 0 || idx as usize >= vs.len() {
                             return Err(format!("index {} out of bounds (len {})", idx, vs.len()));
@@ -542,6 +617,9 @@ fn exec_fn(
                 let lhs = stack.pop().ok_or("stack underflow")?;
                 let res = match bop {
                     BinOp::Add => match (&lhs, &rhs) {
+                        (Value::Int(a), Value::Int(b)) => {
+                            Value::Int(a.checked_add(*b).ok_or("integer addition overflow (i64)")?)
+                        }
                         (Value::Str(a), Value::Str(b)) => {
                             if a.len().saturating_add(b.len()) > 16 * 1024 * 1024 {
                                 return Err("VM string memory limit exceeded (16 MB)".into());
@@ -561,9 +639,6 @@ fn exec_fn(
                                 return Err("VM string memory limit exceeded (16 MB)".into());
                             }
                             Value::Str(format!("{}{}", as_, b))
-                        }
-                        (Value::Int(a), Value::Int(b)) => {
-                            Value::Int(a.checked_add(*b).ok_or("integer addition overflow (i64)")?)
                         }
                         _ => Value::Num(lhs.as_num()? + rhs.as_num()?),
                     },
@@ -586,7 +661,9 @@ fn exec_fn(
                         }
                         _ => {
                             let d = rhs.as_num()?;
-                            if d == 0.0 { return Err("runtime division by zero".into()); }
+                            if d == 0.0 {
+                                return Err("runtime division by zero".into());
+                            }
                             Value::Num(lhs.as_num()? / d)
                         }
                     },
@@ -597,7 +674,9 @@ fn exec_fn(
                         }
                         _ => {
                             let d = rhs.as_num()?;
-                            if d == 0.0 { return Err("runtime modulo by zero".into()); }
+                            if d == 0.0 {
+                                return Err("runtime modulo by zero".into());
+                            }
                             Value::Num(lhs.as_num()? % d)
                         }
                     },
@@ -608,18 +687,18 @@ fn exec_fn(
                         _ => Value::Num(lhs.as_num()?.powf(rhs.as_num()?)),
                     },
                     BinOp::Eq => match (&lhs, &rhs) {
+                        (Value::Int(a), Value::Int(b)) => Value::Bool(a == b),
                         (Value::Str(a), Value::Str(b)) => Value::Bool(a == b),
                         (Value::Bool(a), Value::Bool(b)) => Value::Bool(a == b),
-                        (Value::Int(a), Value::Int(b)) => Value::Bool(a == b),
                         (Value::BigInt(a), Value::BigInt(b)) => Value::Bool(a == b),
                         (Value::Int(a), Value::BigInt(b)) => Value::Bool(*a >= 0 && (*a as u128) == *b),
                         (Value::BigInt(a), Value::Int(b)) => Value::Bool(*b >= 0 && *a == (*b as u128)),
                         _ => Value::Bool(lhs.as_num()? == rhs.as_num()?),
                     },
                     BinOp::Ne => match (&lhs, &rhs) {
+                        (Value::Int(a), Value::Int(b)) => Value::Bool(a != b),
                         (Value::Str(a), Value::Str(b)) => Value::Bool(a != b),
                         (Value::Bool(a), Value::Bool(b)) => Value::Bool(a != b),
-                        (Value::Int(a), Value::Int(b)) => Value::Bool(a != b),
                         (Value::BigInt(a), Value::BigInt(b)) => Value::Bool(a != b),
                         (Value::Int(a), Value::BigInt(b)) => Value::Bool(*a < 0 || (*a as u128) != *b),
                         (Value::BigInt(a), Value::Int(b)) => Value::Bool(*b < 0 || *a != (*b as u128)),
@@ -658,22 +737,36 @@ fn exec_fn(
                     ip = *t;
                 }
             }
+            Op::CallUser(target_idx, argc) => {
+                let target = &fns[*target_idx];
+                if *argc != target.params.len() {
+                    return Err(format!("'{}' expects {} args, got {}", target.name, target.params.len(), argc));
+                }
+                if frames.len() > 256 {
+                    return Err("recursion depth limit exceeded".into());
+                }
+                let arg_start = stack.len().checked_sub(*argc).ok_or("stack underflow")?;
+                if target.has_param_bounds {
+                    check_param_bounds(target, &stack[arg_start..])?;
+                }
+                frames.push(Frame { fn_idx: cur_fn, ip, bp, sp });
+                let next_bp = locals.len();
+                let extra = target.locals_count.saturating_sub(*argc);
+                locals.extend(stack.drain(arg_start..));
+                if extra > 0 {
+                    locals.resize(next_bp + target.locals_count, Value::Void);
+                }
+                cur_fn = *target_idx;
+                ip = 0;
+                bp = next_bp;
+                sp = stack.len();
+                code = &target.code;
+            }
             Op::Call(name, argc) => {
-                let mut call_args = Vec::with_capacity(*argc);
-                for _ in 0..*argc {
-                    call_args.push(stack.pop().ok_or("stack underflow")?);
-                }
-                call_args.reverse();
-                if let Some(target) = fns.get(name) {
-                    if call_args.len() != target.params.len() {
-                        return Err(format!("'{}' expects {} args, got {}", name, target.params.len(), call_args.len()));
-                    }
-                    let rv = exec_fn(target, &call_args, fns, globals, outputs, steps, max_steps, depth + 1)?;
-                    stack.push(rv);
-                } else {
-                    let rv = call_builtin(name, &call_args, outputs)?;
-                    stack.push(rv);
-                }
+                let arg_start = stack.len().checked_sub(*argc).ok_or("stack underflow")?;
+                let rv = call_builtin(name, &stack[arg_start..], outputs)?;
+                stack.truncate(arg_start);
+                stack.push(rv);
             }
             Op::Out => {
                 let v = stack.pop().ok_or("stack underflow")?;
@@ -689,12 +782,22 @@ fn exec_fn(
                 let _ = stack.pop();
             }
             Op::Return => {
-                return Ok(stack.pop().unwrap_or(Value::Void));
+                let rv = stack.pop().unwrap_or(Value::Void);
+                locals.truncate(bp);
+                stack.truncate(sp);
+                if let Some(caller) = frames.pop() {
+                    cur_fn = caller.fn_idx;
+                    ip = caller.ip;
+                    bp = caller.bp;
+                    sp = caller.sp;
+                    code = &fns[cur_fn].code;
+                    stack.push(rv);
+                } else {
+                    return Ok(rv);
+                }
             }
         }
     }
-
-    Ok(Value::Void)
 }
 
 fn call_builtin(name: &str, args: &[Value], outputs: &mut Vec<String>) -> Result<Value, String> {
@@ -850,6 +953,66 @@ fn call_builtin(name: &str, args: &[Value], outputs: &mut Vec<String>) -> Result
             }
             _ => Err("sat_check expects a formula string".into()),
         },
+        "relu" => {
+            if args.len() != 1 { return Err("relu expects 1 arg".into()); }
+            Ok(Value::Num(crate::stdlib::relu(args[0].as_num()?)))
+        }
+        "sigmoid" => {
+            if args.len() != 1 { return Err("sigmoid expects 1 arg".into()); }
+            Ok(Value::Num(crate::stdlib::sigmoid(args[0].as_num()?)))
+        }
+        "gelu" => {
+            if args.len() != 1 { return Err("gelu expects 1 arg".into()); }
+            Ok(Value::Num(crate::stdlib::gelu(args[0].as_num()?)))
+        }
+        "softmax" => {
+            if args.len() != 1 { return Err("softmax expects 1 list arg".into()); }
+            match &args[0] {
+                Value::List(vs) => {
+                    let xs: Result<Vec<f64>, String> = vs.iter().map(|v| v.as_num()).collect();
+                    let sm = crate::stdlib::softmax(&xs?);
+                    Ok(Value::List(sm.into_iter().map(Value::Num).collect()))
+                }
+                _ => Err("softmax expects a list of numbers".into()),
+            }
+        }
+        "dot" => {
+            if args.len() != 2 { return Err("dot expects 2 list args".into()); }
+            match (&args[0], &args[1]) {
+                (Value::List(a), Value::List(b)) => {
+                    let xa: Result<Vec<f64>, String> = a.iter().map(|v| v.as_num()).collect();
+                    let xb: Result<Vec<f64>, String> = b.iter().map(|v| v.as_num()).collect();
+                    Ok(Value::Num(crate::stdlib::dot(&xa?, &xb?)?))
+                }
+                _ => Err("dot expects two lists of numbers".into()),
+            }
+        }
+        "cosine_sim" => {
+            if args.len() != 2 { return Err("cosine_sim expects 2 list args".into()); }
+            match (&args[0], &args[1]) {
+                (Value::List(a), Value::List(b)) => {
+                    let xa: Result<Vec<f64>, String> = a.iter().map(|v| v.as_num()).collect();
+                    let xb: Result<Vec<f64>, String> = b.iter().map(|v| v.as_num()).collect();
+                    Ok(Value::Num(crate::stdlib::cosine_sim(&xa?, &xb?)?))
+                }
+                _ => Err("cosine_sim expects two lists of numbers".into()),
+            }
+        }
+        "argmax" => {
+            if args.len() != 1 { return Err("argmax expects 1 list arg".into()); }
+            match &args[0] {
+                Value::List(vs) => {
+                    let xs: Result<Vec<f64>, String> = vs.iter().map(|v| v.as_num()).collect();
+                    let idx = crate::stdlib::argmax(&xs?).ok_or("argmax on empty list")?;
+                    Ok(Value::Int(idx as i64))
+                }
+                _ => Err("argmax expects a list of numbers".into()),
+            }
+        }
+        "hole" => {
+            let label = args.first().map(|v| format!("{}", v)).unwrap_or_else(|| "unnamed".into());
+            Err(format!("cannot execute incomplete hole(\"{}\")", label))
+        }
         "consume" | "close" | "free" | "drop" => Ok(Value::Void),
         other => Err(format!("unknown function '{}'", other)),
     }

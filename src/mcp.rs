@@ -2,7 +2,9 @@
 //! Compatible with Claude Desktop, Claude Code, Cursor, Windsurf, VS Code Copilot,
 //! Zed, Cline, Continue, Antigravity, LangChain/MCP, and any JSON-RPC 2.0 MCP client.
 
+use crate::agent;
 use crate::ast::{DomainKind, Item};
+use crate::codegen;
 use crate::domains;
 use crate::ir;
 use crate::json::{parse_json, Json};
@@ -11,7 +13,9 @@ use crate::math;
 use crate::parser;
 use crate::printer::{estimate_tokens, format_program, pack_ai, unpack_ai};
 use crate::prover::ProofStatus;
+use crate::prover_ext;
 use crate::prune;
+use crate::stdlib;
 use crate::types;
 use crate::vm;
 use std::env;
@@ -20,20 +24,22 @@ use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 
 pub const SERVER_NAME: &str = "aleph";
-pub const SERVER_VERSION: &str = "0.6.0";
+pub const SERVER_VERSION: &str = "0.7.0";
 const SUPPORTED_VERSIONS: &[&str] = &["2025-03-26", "2024-11-05"];
 
 const LANGUAGE_SPEC_URI: &str = "aleph://spec/language";
 const IR1_SPEC_URI: &str = "aleph://spec/ir1";
 const AUDIT_URI: &str = "aleph://audit";
 
-const LANGUAGE_SPEC_TEXT: &str = r#"# ALEPH v0.6.0 Quick Spec for AI Agents
+const LANGUAGE_SPEC_TEXT: &str = r#"# ALEPH v0.7.0 Quick Spec for AI Agents
 - Functions: `fn name(x: int[1..100]) -> int pre x > 0 post result >= x { return x }`
 - Types: `int` (exact 64-bit checked arithmetic, `BigInt` for exact combinatorics/fib), `float`, `bool`, `str`, `list[T]`, affine `own`, units (`m`, `s`, `kg`, `rad`, `px`, `norm`, `Hz`, `mps`, `mps2`, `N`, `J`, `kJ`, `W`, `kW`, `Pa`).
 - Refinements: `int[0..100]`, `float[0..]`, `float { m >= 0 } kg`, `float kg { m >= 0 }`. Bounds scale by unit prefix and are checked at call sites and runtime.
 - Theorems: `prove id(x: float[-10..10]) { x * x >= 0 }` — sound outward-rounded interval / exact rational FM / exact symbolic proving (no hidden epsilons).
+- Partial programs: `hole("name")` marks an incomplete expression; reported as unproved & listed in `--json` output.
 - Control flow: `if c { ... } else { ... }`, `for i in 0..n inv P { ... }`, `for i in 0..=n inv P { ... }`, `while c inv P { ... }`, `mut x = 0`, `x += 1`, `out expr`.
-- Native Math/Logic builtins: `is_prime(n)`, `gcd(a, b)`, `lcm(a, b)`, `mod_pow(b, e, m)`, `totient(n)`, `ncr(n, r)`, `npr(n, r)`, `catalan(n)`, `fib_exact(n)`, `normal_cdf(x, mu, sigma)`, `entropy_bits([...])`, `mat_det2(a, b, c, d)`, `mandelbrot(re, im, max_iter)`, `sha256_hex(s)`, `sat_check(formula)`, `sqrt(x)`, `abs(x)`, `min(...)`, `max(...)`, `clamp(x, lo, hi)`.
+- Native Math/Logic/ML builtins: `is_prime(n)`, `gcd(a, b)`, `lcm(a, b)`, `mod_pow(b, e, m)`, `totient(n)`, `ncr(n, r)`, `npr(n, r)`, `catalan(n)`, `fib_exact(n)`, `normal_cdf(x, mu, sigma)`, `entropy_bits([...])`, `mat_det2(a, b, c, d)`, `mandelbrot(re, im, max_iter)`, `sha256_hex(s)`, `sat_check(formula)`, `relu(x)`, `sigmoid(x)`, `gelu(x)`, `softmax([...])`, `dot(a, b)`, `cosine_sim(a, b)`, `argmax([...])`.
+- Multi-target emit: `aleph_emit` lowers ALEPH to `c` (C11 checked), `rust` (2021 checked), `wasm` (binary 1.0 base64), `wat`, `python`, or `ts`.
 - Sculta-Pipe CAD: `mesh "Part" { strict = true; solid = gridfinity_bin(2, 1, 6) | align_z0() }`
 - Domains: `app`, `web`, `game`, `mesh` (exports `.obj`, `.stl`, `.3mf`, `.step`, `.svg`, `_3d.html`), `video` (`.gif`, `.wav`, `_studio.html`).
 "#;
@@ -78,6 +84,7 @@ pub fn tools_list_json() -> Json {
             ("description", Json::s(desc)),
         ])
     };
+    let prop_int = |desc: &str| Json::obj(vec![("type", Json::s("integer")), ("description", Json::s(desc))]);
     let tool = |name: &str, desc: &str, props: Vec<(&str, Json)>, req: Vec<&str>| {
         Json::obj(vec![
             ("name", Json::s(name)),
@@ -96,19 +103,83 @@ pub fn tools_list_json() -> Json {
     Json::Arr(vec![
         tool(
             "aleph_check",
-            "Type-check, dimensional-unit-check, and formally verify ALEPH source code using the built-in sound hyper-math prover. Returns error if any diagnostic, refutation, or unproved obligation exists.",
-            vec![("code", prop_str("ALEPH (.al) source code to verify."))],
+            "Type-check, dimensional-unit-check, and formally verify ALEPH source code using the built-in sound parallel hyper-math prover. Returns error if any diagnostic, refutation, or unproved obligation exists.",
+            vec![
+                ("code", prop_str("ALEPH (.al) source code to verify.")),
+                ("json", prop_bool("Optional: return structured LLM repair JSON with hints, counterexamples, and holes (default: false).")),
+            ],
             vec!["code"],
         ),
         tool(
             "aleph_prove",
             "Return detailed formal proof certificates (PROVED, REFUTED with counterexample, or UNPROVED) for ALEPH code.",
-            vec![("code", prop_str("ALEPH (.al) source code to verify."))],
+            vec![
+                ("code", prop_str("ALEPH (.al) source code to verify.")),
+                ("json", prop_bool("Optional: return structured LLM repair JSON (default: false).")),
+            ],
             vec!["code"],
         ),
         tool(
+            "aleph_emit",
+            "Lower verified ALEPH source to production targets: c (C11 checked int64_t), rust (Rust 2021 checked i64), wasm (WebAssembly 1.0 binary base64), wat, python (Python 3.12), or ts (TypeScript).",
+            vec![
+                ("target", prop_str("Target language: 'c', 'rust', 'wasm', 'wat', 'python', or 'ts'.")),
+                ("code", prop_str("ALEPH (.al) source code to compile.")),
+            ],
+            vec!["target", "code"],
+        ),
+        tool(
+            "aleph_infer",
+            "Automatically infer and soundly verify missing postconditions and inductive loop invariants for ALEPH functions.",
+            vec![("code", prop_str("ALEPH (.al) source code to analyze."))],
+            vec!["code"],
+        ),
+        tool(
+            "aleph_cert",
+            "Emit a tamper-evident @ALEPH-CERT-1 SHA-256-chained proof certificate JSON for ALEPH code, or verify an existing certificate when `cert` is passed.",
+            vec![
+                ("code", prop_str("ALEPH (.al) source code.")),
+                ("cert", prop_str("Optional: existing @ALEPH-CERT-1 JSON string to independently verify instead of generating.")),
+            ],
+            vec![],
+        ),
+        tool(
+            "aleph_refine",
+            "Run the one-shot agent refinement loop: parse -> parallel prove -> infer contracts -> distill -> pack @ALC1 -> emit @ALEPH-CERT-1 digest JSON.",
+            vec![("code", prop_str("ALEPH (.al) source code."))],
+            vec!["code"],
+        ),
+        tool(
+            "aleph_fuzz",
+            "Run deterministic refinement-aware property-based fuzz testing against ALEPH functions on the bytecode VM.",
+            vec![
+                ("code", prop_str("ALEPH (.al) source code.")),
+                ("fn_name", prop_str("Optional: specific function name to fuzz.")),
+                ("iters", prop_int("Optional: number of deterministic fuzz iterations (default: 64).")),
+            ],
+            vec!["code"],
+        ),
+        tool(
+            "aleph_search",
+            "Search files inside the sandboxed project root (ALEPH_FS_ROOT or cwd) for a substring query.",
+            vec![
+                ("query", prop_str("Substring to search for.")),
+                ("max_hits", prop_int("Optional: maximum matches to return (default: 50).")),
+            ],
+            vec!["query"],
+        ),
+        tool(
+            "aleph_stdlib",
+            "Invoke ALEPH v0.7.0 pure-Rust standard library helpers (list, cbor_hex, msgpack_hex, ws_accept, digest, relu, sigmoid, gelu, softmax).",
+            vec![
+                ("op", prop_str("Stdlib operation name (e.g. 'list', 'cbor_hex', 'msgpack_hex', 'ws_accept', 'digest', 'relu', 'sigmoid', 'gelu', 'softmax').")),
+                ("args", prop_arr_str("String arguments passed to the stdlib operation.")),
+            ],
+            vec!["op"],
+        ),
+        tool(
             "aleph_run",
-            "Verify and execute ALEPH code on the built-in bytecode VM (exact checked i64 + BigInt, native Math & Logic builtins). Refuses execution if proofs are refuted or unit/type errors exist.",
+            "Verify and execute ALEPH code on the built-in flat-arena bytecode VM (exact checked i64 + BigInt, native Math/Logic/ML builtins). Refuses execution if proofs are refuted or unit/type errors exist.",
             vec![("code", prop_str("ALEPH (.al) source code containing fn main()."))],
             vec!["code"],
         ),
@@ -172,7 +243,7 @@ pub fn tools_list_json() -> Json {
         ),
         tool(
             "aleph_audit",
-            "Report ALEPH binary size vs the 10 MB core target, zero-dependency status, and implemented Math/Logic/IR/Domain modules.",
+            "Report ALEPH binary size vs the 10 MB core target, zero-dependency status, and implemented Math/Logic/Stdlib/Codegen/IR/Domain modules.",
             vec![],
             vec![],
         ),
@@ -257,7 +328,7 @@ fn handle_single_rpc(req: Json) -> Option<Json> {
                     ("serverInfo", Json::obj(vec![("name", Json::s(SERVER_NAME)), ("version", Json::s(SERVER_VERSION))])),
                     (
                         "instructions",
-                        Json::s("ALEPH v0.6.0 AI-native language, sound hyper-math prover, pure-Rust Math Engine, Logic/SAT Engine, IR1 optimizer, @ALC1 codec, and Sculta-Pipe CAD toolset (~1 MB core, zero external deps)."),
+                        Json::s("ALEPH v0.7.0 AI-native language, parallel hyper-math prover, @ALEPH-CERT-1 proof certs, pure-Rust Math/Logic/Stdlib engines, multi-target emit (C/Rust/WASM/WAT/Python/TS), IR1 optimizer, @ALC1 codec, and Sculta-Pipe CAD toolset (19 MCP tools, zero external deps)."),
                     ),
                 ]),
             )
@@ -495,7 +566,11 @@ fn audit_text() -> String {
     for (n, d) in logic::engine_domains() {
         out.push_str(&format!("  - {:<15}: {}\n", n, d));
     }
-    out.push_str(&format!("Shared IR: {} | AI codec: @ALC1 | MCP server: stdio JSON-RPC 2.0", ir::IR_VERSION));
+    out.push_str(&format!("Stdlib domains ({}):\n", stdlib::stdlib_domains().len()));
+    for (n, d) in stdlib::stdlib_domains() {
+        out.push_str(&format!("  - {:<12}: {}\n", n, d));
+    }
+    out.push_str(&format!("Emit targets: c, rust, wasm, wat, python, ts | Certs: @ALEPH-CERT-1\nShared IR: {} | AI codec: @ALC1 | MCP server: stdio JSON-RPC 2.0 (19 tools)", ir::IR_VERSION));
     out
 }
 
@@ -557,14 +632,100 @@ fn exec_tool(name: &str, args: &Json) -> Result<String, String> {
     match name {
         "aleph_check" | "aleph_prove" => {
             let code = req_str(args, "code")?;
+            let json_mode = args.get("json").and_then(|v| v.as_bool()).unwrap_or(false);
             let prog = parser::parse(code).map_err(|d| d.to_string())?;
-            let report = types::verify_program(&prog);
-            let txt = format_report(&report, name == "aleph_prove");
+            let report = prover_ext::verify_program_parallel(&prog);
+            let txt = if json_mode {
+                agent::report_to_json(code, &report, Some(&prog)).stringify()
+            } else {
+                format_report(&report, name == "aleph_prove")
+            };
             if report.has_errors() || report.unproved_count() > 0 {
                 Err(txt)
             } else {
                 Ok(txt)
             }
+        }
+        "aleph_emit" => {
+            let target = req_str(args, "target")?;
+            let code = req_str(args, "code")?;
+            let prog = parser::parse(code).map_err(|d| d.to_string())?;
+            let report = prover_ext::verify_program_parallel(&prog);
+            if report.has_errors() {
+                return Err(format_report(&report, false));
+            }
+            match target {
+                "c" => codegen::emit_c(&prog),
+                "rust" | "rs" => codegen::emit_rust(&prog),
+                "python" | "py" => codegen::emit_python(&prog),
+                "ts" | "typescript" => codegen::emit_typescript(&prog),
+                "wat" => codegen::emit_wat(&prog),
+                "wasm" => {
+                    let bytes = codegen::emit_wasm(&prog)?;
+                    Ok(Json::obj(vec![
+                        ("target", Json::s("wasm")),
+                        ("bytes", Json::Num(bytes.len() as f64)),
+                        ("base64", Json::s(stdlib::base64_encode(&bytes))),
+                    ])
+                    .stringify())
+                }
+                other => Err(format!("unknown emit target '{}' (expected c, rust, wasm, wat, python, ts)", other)),
+            }
+        }
+        "aleph_infer" => {
+            let code = req_str(args, "code")?;
+            let prog = parser::parse(code).map_err(|d| d.to_string())?;
+            let items = prover_ext::infer_contracts(&prog);
+            let arr: Vec<Json> = items
+                .iter()
+                .map(|c| {
+                    Json::obj(vec![
+                        ("target", Json::s(&c.target)),
+                        ("kind", Json::s(c.kind)),
+                        ("formula", Json::s(&c.formula)),
+                        ("method", Json::s(c.method)),
+                        ("line", Json::Num(c.span.line as f64)),
+                        ("col", Json::Num(c.span.col as f64)),
+                    ])
+                })
+                .collect();
+            Ok(Json::obj(vec![("inferred", Json::Arr(arr))]).stringify())
+        }
+        "aleph_cert" => {
+            if let Some(cert_str) = args.get("cert").and_then(|v| v.as_str()) {
+                let src_opt = args.get("code").and_then(|v| v.as_str());
+                return prover_ext::verify_proof_certificate(cert_str, src_opt);
+            }
+            let code = req_str(args, "code")?;
+            let prog = parser::parse(code).map_err(|d| d.to_string())?;
+            let report = prover_ext::verify_program_parallel(&prog);
+            Ok(prover_ext::emit_proof_certificate(code, &report).stringify())
+        }
+        "aleph_refine" => {
+            let code = req_str(args, "code")?;
+            Ok(agent::refine_pipeline(code)?.stringify())
+        }
+        "aleph_fuzz" => {
+            let code = req_str(args, "code")?;
+            let fn_name = args.get("fn_name").and_then(|v| v.as_str());
+            let iters = args.get("iters").and_then(|v| v.as_f64()).map(|x| x.max(1.0) as usize).unwrap_or(64);
+            Ok(agent::fuzz_program(code, fn_name, iters)?.stringify())
+        }
+        "aleph_search" => {
+            let query = req_str(args, "query")?;
+            let max_hits = args.get("max_hits").and_then(|v| v.as_f64()).map(|x| x.max(1.0) as usize).unwrap_or(50);
+            Ok(agent::project_search(query, max_hits)?.stringify())
+        }
+        "aleph_stdlib" => {
+            let op = req_str(args, "op")?;
+            let str_args: Vec<String> = args
+                .get("args")
+                .and_then(|v| v.as_arr())
+                .map(|xs| xs.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+                .unwrap_or_default();
+            let mut argv = vec![op.to_string()];
+            argv.extend(str_args);
+            crate::exec_stdlib_string(&argv)
         }
         "aleph_run" => {
             let code = req_str(args, "code")?;

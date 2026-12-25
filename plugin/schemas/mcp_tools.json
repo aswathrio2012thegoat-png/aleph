@@ -1,13 +1,17 @@
 [
   {
     "name": "aleph_check",
-    "description": "Type-check, dimensional-unit-check, and formally verify ALEPH source code using the built-in sound hyper-math prover. Returns error if any diagnostic, refutation, or unproved obligation exists.",
+    "description": "Type-check, dimensional-unit-check, and formally verify ALEPH source code using the built-in sound parallel hyper-math prover. Returns error if any diagnostic, refutation, or unproved obligation exists.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "code": {
           "type": "string",
           "description": "ALEPH (.al) source code to verify."
+        },
+        "json": {
+          "type": "boolean",
+          "description": "Optional: return structured LLM repair JSON with hints, counterexamples, and holes (default: false)."
         }
       },
       "required": [
@@ -24,6 +28,10 @@
         "code": {
           "type": "string",
           "description": "ALEPH (.al) source code to verify."
+        },
+        "json": {
+          "type": "boolean",
+          "description": "Optional: return structured LLM repair JSON (default: false)."
         }
       },
       "required": [
@@ -32,8 +40,146 @@
     }
   },
   {
+    "name": "aleph_emit",
+    "description": "Lower verified ALEPH source to production targets: c (C11 checked int64_t), rust (Rust 2021 checked i64), wasm (WebAssembly 1.0 binary base64), wat, python (Python 3.12), or ts (TypeScript).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "target": {
+          "type": "string",
+          "description": "Target language: 'c', 'rust', 'wasm', 'wat', 'python', or 'ts'."
+        },
+        "code": {
+          "type": "string",
+          "description": "ALEPH (.al) source code to compile."
+        }
+      },
+      "required": [
+        "target",
+        "code"
+      ]
+    }
+  },
+  {
+    "name": "aleph_infer",
+    "description": "Automatically infer and soundly verify missing postconditions and inductive loop invariants for ALEPH functions.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "description": "ALEPH (.al) source code to analyze."
+        }
+      },
+      "required": [
+        "code"
+      ]
+    }
+  },
+  {
+    "name": "aleph_cert",
+    "description": "Emit a tamper-evident @ALEPH-CERT-1 SHA-256-chained proof certificate JSON for ALEPH code, or verify an existing certificate when `cert` is passed.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "description": "ALEPH (.al) source code."
+        },
+        "cert": {
+          "type": "string",
+          "description": "Optional: existing @ALEPH-CERT-1 JSON string to independently verify instead of generating."
+        }
+      },
+      "required": []
+    }
+  },
+  {
+    "name": "aleph_refine",
+    "description": "Run the one-shot agent refinement loop: parse -> parallel prove -> infer contracts -> distill -> pack @ALC1 -> emit @ALEPH-CERT-1 digest JSON.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "description": "ALEPH (.al) source code."
+        }
+      },
+      "required": [
+        "code"
+      ]
+    }
+  },
+  {
+    "name": "aleph_fuzz",
+    "description": "Run deterministic refinement-aware property-based fuzz testing against ALEPH functions on the bytecode VM.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "description": "ALEPH (.al) source code."
+        },
+        "fn_name": {
+          "type": "string",
+          "description": "Optional: specific function name to fuzz."
+        },
+        "iters": {
+          "type": "integer",
+          "description": "Optional: number of deterministic fuzz iterations (default: 64)."
+        }
+      },
+      "required": [
+        "code"
+      ]
+    }
+  },
+  {
+    "name": "aleph_search",
+    "description": "Search files inside the sandboxed project root (ALEPH_FS_ROOT or cwd) for a substring query.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string",
+          "description": "Substring to search for."
+        },
+        "max_hits": {
+          "type": "integer",
+          "description": "Optional: maximum matches to return (default: 50)."
+        }
+      },
+      "required": [
+        "query"
+      ]
+    }
+  },
+  {
+    "name": "aleph_stdlib",
+    "description": "Invoke ALEPH v0.7.0 pure-Rust standard library helpers (list, cbor_hex, msgpack_hex, ws_accept, digest, relu, sigmoid, gelu, softmax).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "op": {
+          "type": "string",
+          "description": "Stdlib operation name (e.g. 'list', 'cbor_hex', 'msgpack_hex', 'ws_accept', 'digest', 'relu', 'sigmoid', 'gelu', 'softmax')."
+        },
+        "args": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "String arguments passed to the stdlib operation."
+        }
+      },
+      "required": [
+        "op"
+      ]
+    }
+  },
+  {
     "name": "aleph_run",
-    "description": "Verify and execute ALEPH code on the built-in bytecode VM (exact checked i64 + BigInt, native Math & Logic builtins). Refuses execution if proofs are refuted or unit/type errors exist.",
+    "description": "Verify and execute ALEPH code on the built-in flat-arena bytecode VM (exact checked i64 + BigInt, native Math/Logic/ML builtins). Refuses execution if proofs are refuted or unit/type errors exist.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -197,7 +343,7 @@
   },
   {
     "name": "aleph_audit",
-    "description": "Report ALEPH binary size vs the 10 MB core target, zero-dependency status, and implemented Math/Logic/IR/Domain modules.",
+    "description": "Report ALEPH binary size vs the 10 MB core target, zero-dependency status, and implemented Math/Logic/Stdlib/Codegen/IR/Domain modules.",
     "inputSchema": {
       "type": "object",
       "properties": {},

@@ -1,5 +1,7 @@
 #![allow(dead_code)]
+mod agent;
 mod ast;
+mod codegen;
 mod domains;
 mod ir;
 mod json;
@@ -10,8 +12,10 @@ mod mcp;
 mod parser;
 mod printer;
 mod prover;
+mod prover_ext;
 mod prune;
 mod span;
+mod stdlib;
 mod sym;
 mod types;
 mod units;
@@ -22,6 +26,8 @@ mod tests;
 mod tests_engine;
 #[cfg(test)]
 mod tests_adversarial;
+#[cfg(test)]
+mod tests_v07;
 
 use ast::{DomainKind, Item};
 use printer::{estimate_tokens, format_program, pack_ai, unpack_ai};
@@ -60,6 +66,7 @@ fn main() {
     }
 
     let allow_unproved = args.iter().any(|a| a == "--allow-unproved");
+    let json_mode = args.iter().any(|a| a == "--json");
     let cmd = args[1].as_str();
     let res = match cmd {
         "info" | "version" | "--version" | "-v" => cmd_info(),
@@ -69,8 +76,18 @@ fn main() {
             Ok(())
         }
         "mcp" => cmd_mcp(&args[2..]),
-        "check" => require_file(&args, 2).and_then(|f| cmd_check(&f, false, allow_unproved)),
-        "prove" => require_file(&args, 2).and_then(|f| cmd_check(&f, true, allow_unproved)),
+        "check" => require_file(&args, 2).and_then(|f| cmd_check(&f, false, allow_unproved, json_mode)),
+        "prove" => require_file(&args, 2).and_then(|f| cmd_check(&f, true, allow_unproved, json_mode)),
+        "emit" => cmd_emit(&args[2..]),
+        "infer" => require_file(&args, 2).and_then(|f| cmd_infer(&f, json_mode)),
+        "cert" => require_file(&args, 2).and_then(|f| cmd_cert(&f, find_opt(&args, "-o").as_deref())),
+        "cert-verify" => require_file(&args, 2).and_then(|cf| cmd_cert_verify(&cf, args.get(3).map(|s| s.as_str()))),
+        "refine" => require_file(&args, 2).and_then(|f| cmd_refine(&f)),
+        "fuzz" => cmd_fuzz(&args[2..]),
+        "search" => args.get(2).ok_or_else(|| "missing search query".to_string()).and_then(|q| cmd_search(q)),
+        "compat" => require_file(&args, 2).and_then(|f| cmd_compat(&f, find_opt(&args, "-o").as_deref())),
+        "corpus" => cmd_corpus(&args[2..]),
+        "stdlib" => cmd_stdlib(&args[2..]),
         "ir" => require_file(&args, 2).and_then(|f| cmd_ir(&f, find_opt(&args, "-o").as_deref())),
         "math" => cmd_math(&args[2..]),
         "logic" => cmd_logic(&args[2..]),
@@ -108,24 +125,33 @@ fn main() {
 
 fn print_usage() {
     out_line(
-        "Aleph v0.6.0 — AI-Native Computational Language & Universal AI-Agent Plugin
+        "Aleph v0.7.0 — AI-Native Computational Language & Universal AI-Agent Plugin
 Usage:
-  aleph mcp   [--tools-json]         Start MCP stdio JSON-RPC 2.0 server (for AI agents)
-  aleph check <file.al> [--allow-unproved]  Type-check, unit-check, and verify proofs
-  aleph prove <file.al> [--allow-unproved]  Print detailed formal proof certificates
-  aleph ir    <file.al> [-o out.ir]  Emit validated compact IR1 & dep/SAT analysis
-  aleph math  <op> [args...]         Run Math Engine (prime, factor, gcd, lcm, fib, ncr,
-                                     modpow, totient, det2, fft, sha256, entropy, normal_cdf)
-  aleph logic <op> <formula>         Run Logic Engine (sat, taut, unsat, models, cnf)
-  aleph inspect <file.al>            Sculta CAD mesh inspection (WT/FLIP/NM/B/genus/bed)
-  aleph run   <file.al>              Verify and execute on the Aleph bytecode VM
-  aleph distill <file.al> [-o out]   Analyze necessity & prune unneeded code
-  aleph build <file.al> [-o dir]     Compile app/web/game/mesh(CAD)/video targets
-  aleph pack  <file.al> [-o out.alc] Encode to compact AI wire format (.alc, AST-lossless)
-  aleph unpack <file.alc> [-o out]   Decode .alc back into formatted human .al
-  aleph fmt   <file.al>              Format source canonically
-  aleph audit                        Audit binary size (<10 MB core target) & modules
-  aleph info                         Show toolchain footprint & capabilities",
+  aleph mcp     [--tools-json]           Start MCP stdio JSON-RPC 2.0 server (19 tools)
+  aleph check   <file.al> [--json] [--allow-unproved]  Parallel type/unit/proof verification
+  aleph prove   <file.al> [--json] [--allow-unproved]  Detailed formal proof obligations
+  aleph emit    <c|rust|wasm|wat|python|ts> <file.al> [-o out]  Multi-target codegen
+  aleph infer   <file.al> [--json]       Infer missing postconditions & loop invariants
+  aleph cert    <file.al> [-o out.json]  Emit tamper-evident @ALEPH-CERT-1 proof certificate
+  aleph cert-verify <cert.json> [src.al] Independently verify @ALEPH-CERT-1 certificate
+  aleph refine  <file.al>                One-shot prove + infer + distill + pack + cert JSON
+  aleph fuzz    <file.al> [--iters N] [--fn name]  Refinement-aware property fuzz testing
+  aleph search  <query>                  Sandboxed project code search (ALEPH_FS_ROOT)
+  aleph compat  <file> [-o out.al]       Lower Python/Unicode-math notation to core ALEPH
+  aleph corpus  [--count N] [-o out.jsonl]  Generate prover-verified synthetic JSONL corpus
+  aleph stdlib  <op> [args...]           Run stdlib ops (list, cbor, msgpack, ws_accept, digest, ML)
+  aleph ir      <file.al> [-o out.ir]    Emit validated compact IR1 & dep/SAT analysis
+  aleph math    <op> [args...]           Run Math Engine (prime, factor, gcd, ncr, fft, sha256...)
+  aleph logic   <op> <formula>           Run Logic Engine (sat, taut, unsat, models, cnf)
+  aleph inspect <file.al>                Sculta CAD mesh inspection (WT/FLIP/NM/B/genus/bed)
+  aleph run     <file.al>                Verify and execute on the Aleph flat-arena VM
+  aleph distill <file.al> [-o out]       Analyze necessity & prune unneeded code
+  aleph build   <file.al> [-o dir]       Compile app/web/game/mesh(CAD)/video targets
+  aleph pack    <file.al> [-o out.alc]   Encode to compact AI wire format (.alc, AST-lossless)
+  aleph unpack  <file.alc> [-o out]      Decode .alc back into formatted human .al
+  aleph fmt     <file.al>                Format source canonically
+  aleph audit                            Audit binary size (<10 MB core target) & modules
+  aleph info                             Show toolchain footprint & capabilities",
     );
 }
 
@@ -135,19 +161,19 @@ fn cmd_info() -> Result<(), String> {
     let kib = bytes as f64 / 1024.0;
     let mib = bytes as f64 / (1024.0 * 1024.0);
     let mb_dec = bytes as f64 / 1_000_000.0;
-    out_line(&format!("Aleph v{} (Math + Logic + IR1 + Sculta-Pipe CAD + Universal MCP Plugin)", mcp::SERVER_VERSION));
+    out_line(&format!("Aleph v{} (Math + Logic + Stdlib + Codegen + Certs + Sculta-Pipe CAD + MCP)", mcp::SERVER_VERSION));
     out_line(&format!("  Binary size   : {} bytes ({:.1} KiB / {:.3} MiB / {:.3} MB decimal) / 10.00 MB core target — zero external deps", bytes, kib, mib, mb_dec));
-    out_line("  MCP server    : `aleph mcp` (stdio JSON-RPC 2.0, 12 tools, 3 resources, 2 prompts)");
+    out_line("  MCP server    : `aleph mcp` (stdio JSON-RPC 2.0, 19 tools, 3 resources, 2 prompts)");
     out_line(&format!("  Math Engine   : {} modules (foundational, algebra, geometry, calculus, prob_stats, discrete_adv, applied)", math::engine_domains().len()));
     out_line(&format!("  Logic Engine  : {} modules (propositional/DPLL, fol/Horn/CSP/STLC, temporal_modal LTL/Kripke, DPLL(T) bridge)", logic::engine_domains().len()));
+    out_line(&format!("  Stdlib kits   : {} domains (cbor, msgpack, proto, db, spatial, persistent, cache, ml, concurrency, net, fs, pkg)", stdlib::stdlib_domains().len()));
+    out_line("  Emit targets  : c (C11 checked), rust (2021 checked), wasm (binary 1.0), wat, python, ts");
     out_line(&format!("  Shared IR     : {} deterministic S-expression codec + folding + SCC/topo + SAT spec checks", ir::IR_VERSION));
-    out_line("  Prover engines: SymbolicAlgebra, PolynomialIdentity, SumOfSquares, RadicalSOS,");
-    out_line("                  Interval (outward-rounded), FourierMotzkin (exact), IntervalBnB, Totality, Linearity, UnitGroup");
-    out_line("  Pruner passes : PDG backward slice, prover branch/guard subsumption, mutation-safe copy prop,");
-    out_line("                  algebraic/trig no-op folding, pure CSE dedup, forwarder collapse");
+    out_line("  Prover+Certs  : Parallel verification, auto contract/invariant inference, bounded quantifiers, @ALEPH-CERT-1");
+    out_line("  Agent tooling : --json repair hints, typed hole(), refine, fuzz, search, compat, verified corpus");
     out_line("  Built-in kits : app/web (.html), game (.html Canvas),");
     out_line("                  mesh/CAD Sculta-Pipe (.obj/.stl/.3mf/.step/.svg/.html + WT/FLIP/NM/B/g),");
-    out_line("                  video (.gif LZW/.wav PCM/.html NLE studio), CLI bytecode VM (checked i64 + BigInt)");
+    out_line("                  video (.gif LZW/.wav PCM/.html NLE studio), flat-arena bytecode VM (checked i64 + BigInt)");
     out_line("  AI codec      : AST-lossless .al <-> .alc (@ALC1; comments dropped) + @IR1");
     Ok(())
 }
@@ -203,10 +229,14 @@ fn print_report(report: &types::VerificationReport, verbose: bool) {
     ));
 }
 
-fn cmd_check(path: &str, verbose: bool, allow_unproved: bool) -> Result<(), String> {
-    let (_, prog) = read_parse(path)?;
-    let report = types::verify_program(&prog);
-    print_report(&report, verbose);
+fn cmd_check(path: &str, verbose: bool, allow_unproved: bool, json_mode: bool) -> Result<(), String> {
+    let (src, prog) = read_parse(path)?;
+    let report = prover_ext::verify_program_parallel(&prog);
+    if json_mode {
+        out_line(&agent::report_to_json(&src, &report, Some(&prog)).stringify());
+    } else {
+        print_report(&report, verbose);
+    }
     if report.has_errors() {
         Err("verification failed (errors or refuted proofs found)".into())
     } else if !allow_unproved && report.unproved_count() > 0 {
@@ -217,6 +247,241 @@ fn cmd_check(path: &str, verbose: bool, allow_unproved: bool) -> Result<(), Stri
     } else {
         Ok(())
     }
+}
+
+fn write_file_ensuring_parent(path: &str, data: &[u8]) -> Result<(), String> {
+    if let Some(parent) = Path::new(path).parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| format!("failed to mkdir '{}': {}", parent.display(), e))?;
+        }
+    }
+    fs::write(path, data).map_err(|e| format!("failed to write '{}': {}", path, e))
+}
+
+fn cmd_emit(args: &[String]) -> Result<(), String> {
+    let target = args.first().map(|s| s.as_str()).ok_or("usage: aleph emit <c|rust|wasm|wat|python|ts> <file.al> [-o out]")?;
+    let file = args.get(1).ok_or("missing input .al file for `aleph emit`")?;
+    let out_opt = find_opt(args, "-o");
+    let (_, prog) = read_parse(file)?;
+    let report = prover_ext::verify_program_parallel(&prog);
+    if report.has_errors() {
+        print_report(&report, false);
+        return Err("emit aborted due to verification errors".into());
+    }
+    match target {
+        "c" => {
+            let code = codegen::emit_c(&prog)?;
+            if let Some(op) = out_opt {
+                write_file_ensuring_parent(&op, code.as_bytes())?;
+                out_line(&format!("Emitted C11 ({} bytes) -> {}", code.len(), op));
+            } else {
+                out_str(&code);
+            }
+        }
+        "rust" | "rs" => {
+            let code = codegen::emit_rust(&prog)?;
+            if let Some(op) = out_opt {
+                write_file_ensuring_parent(&op, code.as_bytes())?;
+                out_line(&format!("Emitted Rust 2021 ({} bytes) -> {}", code.len(), op));
+            } else {
+                out_str(&code);
+            }
+        }
+        "python" | "py" => {
+            let code = codegen::emit_python(&prog)?;
+            if let Some(op) = out_opt {
+                write_file_ensuring_parent(&op, code.as_bytes())?;
+                out_line(&format!("Emitted Python ({} bytes) -> {}", code.len(), op));
+            } else {
+                out_str(&code);
+            }
+        }
+        "ts" | "typescript" => {
+            let code = codegen::emit_typescript(&prog)?;
+            if let Some(op) = out_opt {
+                write_file_ensuring_parent(&op, code.as_bytes())?;
+                out_line(&format!("Emitted TypeScript ({} bytes) -> {}", code.len(), op));
+            } else {
+                out_str(&code);
+            }
+        }
+        "wasm" => {
+            let bytes = codegen::emit_wasm(&prog)?;
+            if let Some(op) = out_opt {
+                write_file_ensuring_parent(&op, &bytes)?;
+                out_line(&format!("Emitted WebAssembly binary ({} bytes) -> {}", bytes.len(), op));
+            } else {
+                let stdout = io::stdout();
+                let mut lock = stdout.lock();
+                lock.write_all(&bytes).and_then(|_| lock.flush()).map_err(|e| e.to_string())?;
+            }
+        }
+        "wat" => {
+            let wat = codegen::emit_wat(&prog)?;
+            if let Some(op) = out_opt {
+                write_file_ensuring_parent(&op, wat.as_bytes())?;
+                out_line(&format!("Emitted WAT ({} bytes) -> {}", wat.len(), op));
+            } else {
+                out_str(&wat);
+            }
+        }
+        other => return Err(format!("unknown emit target '{}' (expected c, rust, wasm, wat, python, ts)", other)),
+    }
+    Ok(())
+}
+
+fn cmd_infer(path: &str, json_mode: bool) -> Result<(), String> {
+    let (_, prog) = read_parse(path)?;
+    let items = prover_ext::infer_contracts(&prog);
+    if json_mode {
+        let arr: Vec<json::Json> = items
+            .iter()
+            .map(|c| {
+                json::Json::obj(vec![
+                    ("target", json::Json::s(&c.target)),
+                    ("kind", json::Json::s(c.kind)),
+                    ("formula", json::Json::s(&c.formula)),
+                    ("method", json::Json::s(c.method)),
+                    ("line", json::Json::Num(c.span.line as f64)),
+                    ("col", json::Json::Num(c.span.col as f64)),
+                ])
+            })
+            .collect();
+        out_line(&json::Json::obj(vec![("inferred", json::Json::Arr(arr))]).stringify());
+    } else if items.is_empty() {
+        out_line("No additional contracts or loop invariants inferred.");
+    } else {
+        out_line(&format!("Inferred {} verified contract(s)/invariant(s):", items.len()));
+        for c in &items {
+            out_line(&format!("  [{:<8}] {:<24} {} ({}, {})", c.kind, c.target, c.formula, c.method, c.span));
+        }
+    }
+    Ok(())
+}
+
+fn cmd_cert(path: &str, out_opt: Option<&str>) -> Result<(), String> {
+    let (src, prog) = read_parse(path)?;
+    let report = prover_ext::verify_program_parallel(&prog);
+    let cert = prover_ext::emit_proof_certificate(&src, &report).stringify();
+    if let Some(op) = out_opt {
+        write_file_ensuring_parent(op, cert.as_bytes())?;
+        out_line(&format!("Wrote @ALEPH-CERT-1 proof certificate ({} bytes) -> {}", cert.len(), op));
+    } else {
+        out_line(&cert);
+    }
+    Ok(())
+}
+
+fn cmd_cert_verify(cert_path: &str, src_path: Option<&str>) -> Result<(), String> {
+    let cert_json = fs::read_to_string(cert_path).map_err(|e| format!("failed to read '{}': {}", cert_path, e))?;
+    let src_opt = match src_path {
+        Some(p) => Some(fs::read_to_string(p).map_err(|e| format!("failed to read '{}': {}", p, e))?),
+        None => None,
+    };
+    let msg = prover_ext::verify_proof_certificate(&cert_json, src_opt.as_deref())?;
+    out_line(&msg);
+    Ok(())
+}
+
+fn cmd_refine(path: &str) -> Result<(), String> {
+    let src = fs::read_to_string(path).map_err(|e| format!("failed to read '{}': {}", path, e))?;
+    let res = agent::refine_pipeline(&src)?;
+    out_line(&res.stringify());
+    Ok(())
+}
+
+fn cmd_fuzz(args: &[String]) -> Result<(), String> {
+    let file = args.first().ok_or("usage: aleph fuzz <file.al> [--iters N] [--fn name]")?;
+    let iters = find_opt(args, "--iters").and_then(|s| s.parse::<usize>().ok()).unwrap_or(64);
+    let fn_opt = find_opt(args, "--fn");
+    let src = fs::read_to_string(file).map_err(|e| format!("failed to read '{}': {}", file, e))?;
+    let res = agent::fuzz_program(&src, fn_opt.as_deref(), iters)?;
+    out_line(&res.stringify());
+    Ok(())
+}
+
+fn cmd_search(query: &str) -> Result<(), String> {
+    let res = agent::project_search(query, 50)?;
+    out_line(&res.stringify());
+    Ok(())
+}
+
+fn cmd_compat(path: &str, out_opt: Option<&str>) -> Result<(), String> {
+    let src = fs::read_to_string(path).map_err(|e| format!("failed to read '{}': {}", path, e))?;
+    let lowered = agent::lower_compat(&src);
+    if let Some(op) = out_opt {
+        write_file_ensuring_parent(op, lowered.as_bytes())?;
+        out_line(&format!("Lowered compat source ({} -> {} bytes) -> {}", src.len(), lowered.len(), op));
+    } else {
+        out_str(&lowered);
+    }
+    Ok(())
+}
+
+fn cmd_corpus(args: &[String]) -> Result<(), String> {
+    let count = find_opt(args, "--count").and_then(|s| s.parse::<usize>().ok()).unwrap_or(64);
+    let out_opt = find_opt(args, "-o");
+    let lines = agent::generate_verified_corpus(count);
+    let payload = format!("{}\n", lines.join("\n"));
+    if let Some(op) = out_opt {
+        write_file_ensuring_parent(&op, payload.as_bytes())?;
+        out_line(&format!("Generated {} prover-verified corpus records -> {}", lines.len(), op));
+    } else {
+        out_str(&payload);
+    }
+    Ok(())
+}
+
+pub(crate) fn exec_stdlib_string(args: &[String]) -> Result<String, String> {
+    let op = args.first().map(|s| s.as_str()).unwrap_or("list");
+    match op {
+        "list" | "help" => {
+            let mut lines = vec![
+                "ALEPH v0.7.0 Standard Library CLI ops:".to_string(),
+                "  list | cbor_hex <json> | msgpack_hex <json> | ws_accept <client_key>".to_string(),
+                "  digest <text> | relu <x> | sigmoid <x> | gelu <x> | softmax <x1> <x2> ...".to_string(),
+                "\nImplemented stdlib domains:".to_string(),
+            ];
+            for (name, desc) in stdlib::stdlib_domains() {
+                lines.push(format!("  {:<12}: {}", name, desc));
+            }
+            Ok(lines.join("\n"))
+        }
+        "cbor_hex" => {
+            let raw = args.get(1).ok_or("missing JSON string for cbor_hex")?;
+            let j = json::parse_json(raw)?;
+            let bytes = stdlib::cbor_encode(&j)?;
+            Ok(stdlib::hex_encode(&bytes))
+        }
+        "msgpack_hex" => {
+            let raw = args.get(1).ok_or("missing JSON string for msgpack_hex")?;
+            let j = json::parse_json(raw)?;
+            let bytes = stdlib::msgpack_encode(&j)?;
+            Ok(stdlib::hex_encode(&bytes))
+        }
+        "ws_accept" => {
+            let key = args.get(1).ok_or("missing Sec-WebSocket-Key")?;
+            Ok(stdlib::ws_accept_key(key))
+        }
+        "digest" => {
+            let text = args.get(1).map(|s| s.as_str()).unwrap_or("");
+            Ok(stdlib::pkg_digest(text))
+        }
+        "relu" => Ok(format!("{}", stdlib::relu(parse_f64_arg(args, 1)?))),
+        "sigmoid" => Ok(format!("{}", stdlib::sigmoid(parse_f64_arg(args, 1)?))),
+        "gelu" => Ok(format!("{}", stdlib::gelu(parse_f64_arg(args, 1)?))),
+        "softmax" => {
+            let xs: Result<Vec<f64>, String> = args[1..].iter().map(|s| s.parse::<f64>().map_err(|e| e.to_string())).collect();
+            let sm = stdlib::softmax(&xs?);
+            Ok(sm.iter().map(|v| format!("{:.6}", v)).collect::<Vec<_>>().join(", "))
+        }
+        other => Err(format!("unknown stdlib op '{}'. Run `aleph stdlib list`.", other)),
+    }
+}
+
+fn cmd_stdlib(args: &[String]) -> Result<(), String> {
+    out_line(&exec_stdlib_string(args)?);
+    Ok(())
 }
 
 fn cmd_run(path: &str) -> Result<(), String> {
@@ -695,7 +960,7 @@ fn cmd_audit() -> Result<(), String> {
     out_line(&format!("  Binary size   : {} bytes ({:.2} KiB / {:.3} MiB / {:.3} MB decimal)", bytes, bytes as f64 / 1024.0, mib, mb_dec));
     out_line(&format!("  Core target   : {:.2} MB -> {} ({:.1}% of budget used)", target_mb, if mb_dec < target_mb { "PASS" } else { "OVER" }, 100.0 * mb_dec / target_mb));
     out_line("  Dependencies  : 0 external crates (pure Rust std)");
-    out_line("  MCP Plugin    : `aleph mcp` (JSON-RPC 2.0 stdio, 12 tools, 3 resources, 2 prompts)");
+    out_line("  MCP Plugin    : `aleph mcp` (JSON-RPC 2.0 stdio, 19 tools, 3 resources, 2 prompts)");
     out_line(&format!("  Math modules  : {}", math::engine_domains().len()));
     for (n, d) in math::engine_domains() {
         out_line(&format!("    - {:<13}: {}", n, d));
@@ -704,6 +969,12 @@ fn cmd_audit() -> Result<(), String> {
     for (n, d) in logic::engine_domains() {
         out_line(&format!("    - {:<15}: {}", n, d));
     }
+    out_line(&format!("  Stdlib domains: {}", stdlib::stdlib_domains().len()));
+    for (n, d) in stdlib::stdlib_domains() {
+        out_line(&format!("    - {:<12}: {}", n, d));
+    }
+    out_line("  Emit targets  : c (C11 checked), rust (2021 checked), wasm (binary 1.0), wat, python, ts");
+    out_line("  Proof certs   : @ALEPH-CERT-1 (SHA-256 chained, independently verifiable)");
     out_line(&format!("  Shared IR     : {} (AST -> IR1 -> fold/SCC/SAT -> S-exp round-trip)", ir::IR_VERSION));
     out_line("  Domain kits   : app/web, game, mesh/CAD (Sculta-Pipe .3mf/.step/.svg), video (.gif/.wav)");
     Ok(())

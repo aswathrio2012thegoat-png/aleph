@@ -36,8 +36,8 @@
     "/tools/aleph_check": {
       "post": {
         "operationId": "aleph_check",
-        "summary": "Type-check, dimensional-unit-check, and formally verify ALEPH source code using the built-in sound hyper-math prover. Re",
-        "description": "Type-check, dimensional-unit-check, and formally verify ALEPH source code using the built-in sound hyper-math prover. Returns error if any diagnostic, refutation, or unproved obligation exists.",
+        "summary": "Type-check, dimensional-unit-check, and formally verify ALEPH source code using the built-in sound parallel hyper-math p",
+        "description": "Type-check, dimensional-unit-check, and formally verify ALEPH source code using the built-in sound parallel hyper-math prover. Returns error if any diagnostic, refutation, or unproved obligation exists.",
         "requestBody": {
           "required": true,
           "content": {
@@ -48,6 +48,10 @@
                   "code": {
                     "type": "string",
                     "description": "ALEPH (.al) source code to verify."
+                  },
+                  "json": {
+                    "type": "boolean",
+                    "description": "Optional: return structured LLM repair JSON with hints, counterexamples, and holes (default: false)."
                   }
                 },
                 "required": [
@@ -94,6 +98,10 @@
                   "code": {
                     "type": "string",
                     "description": "ALEPH (.al) source code to verify."
+                  },
+                  "json": {
+                    "type": "boolean",
+                    "description": "Optional: return structured LLM repair JSON (default: false)."
                   }
                 },
                 "required": [
@@ -125,11 +133,359 @@
         }
       }
     },
+    "/tools/aleph_emit": {
+      "post": {
+        "operationId": "aleph_emit",
+        "summary": "Lower verified ALEPH source to production targets: c (C11 checked int64_t), rust (Rust 2021 checked i64), wasm (WebAssem",
+        "description": "Lower verified ALEPH source to production targets: c (C11 checked int64_t), rust (Rust 2021 checked i64), wasm (WebAssembly 1.0 binary base64), wat, python (Python 3.12), or ts (TypeScript).",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "target": {
+                    "type": "string",
+                    "description": "Target language: 'c', 'rust', 'wasm', 'wat', 'python', or 'ts'."
+                  },
+                  "code": {
+                    "type": "string",
+                    "description": "ALEPH (.al) source code to compile."
+                  }
+                },
+                "required": [
+                  "target",
+                  "code"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Tool execution result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "output": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/tools/aleph_infer": {
+      "post": {
+        "operationId": "aleph_infer",
+        "summary": "Automatically infer and soundly verify missing postconditions and inductive loop invariants for ALEPH functions.",
+        "description": "Automatically infer and soundly verify missing postconditions and inductive loop invariants for ALEPH functions.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "code": {
+                    "type": "string",
+                    "description": "ALEPH (.al) source code to analyze."
+                  }
+                },
+                "required": [
+                  "code"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Tool execution result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "output": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/tools/aleph_cert": {
+      "post": {
+        "operationId": "aleph_cert",
+        "summary": "Emit a tamper-evident @ALEPH-CERT-1 SHA-256-chained proof certificate JSON for ALEPH code, or verify an existing certifi",
+        "description": "Emit a tamper-evident @ALEPH-CERT-1 SHA-256-chained proof certificate JSON for ALEPH code, or verify an existing certificate when `cert` is passed.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "code": {
+                    "type": "string",
+                    "description": "ALEPH (.al) source code."
+                  },
+                  "cert": {
+                    "type": "string",
+                    "description": "Optional: existing @ALEPH-CERT-1 JSON string to independently verify instead of generating."
+                  }
+                },
+                "required": []
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Tool execution result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "output": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/tools/aleph_refine": {
+      "post": {
+        "operationId": "aleph_refine",
+        "summary": "Run the one-shot agent refinement loop: parse -> parallel prove -> infer contracts -> distill -> pack @ALC1 -> emit @ALE",
+        "description": "Run the one-shot agent refinement loop: parse -> parallel prove -> infer contracts -> distill -> pack @ALC1 -> emit @ALEPH-CERT-1 digest JSON.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "code": {
+                    "type": "string",
+                    "description": "ALEPH (.al) source code."
+                  }
+                },
+                "required": [
+                  "code"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Tool execution result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "output": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/tools/aleph_fuzz": {
+      "post": {
+        "operationId": "aleph_fuzz",
+        "summary": "Run deterministic refinement-aware property-based fuzz testing against ALEPH functions on the bytecode VM.",
+        "description": "Run deterministic refinement-aware property-based fuzz testing against ALEPH functions on the bytecode VM.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "code": {
+                    "type": "string",
+                    "description": "ALEPH (.al) source code."
+                  },
+                  "fn_name": {
+                    "type": "string",
+                    "description": "Optional: specific function name to fuzz."
+                  },
+                  "iters": {
+                    "type": "integer",
+                    "description": "Optional: number of deterministic fuzz iterations (default: 64)."
+                  }
+                },
+                "required": [
+                  "code"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Tool execution result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "output": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/tools/aleph_search": {
+      "post": {
+        "operationId": "aleph_search",
+        "summary": "Search files inside the sandboxed project root (ALEPH_FS_ROOT or cwd) for a substring query.",
+        "description": "Search files inside the sandboxed project root (ALEPH_FS_ROOT or cwd) for a substring query.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string",
+                    "description": "Substring to search for."
+                  },
+                  "max_hits": {
+                    "type": "integer",
+                    "description": "Optional: maximum matches to return (default: 50)."
+                  }
+                },
+                "required": [
+                  "query"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Tool execution result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "output": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/tools/aleph_stdlib": {
+      "post": {
+        "operationId": "aleph_stdlib",
+        "summary": "Invoke ALEPH v0.7.0 pure-Rust standard library helpers (list, cbor_hex, msgpack_hex, ws_accept, digest, relu, sigmoid, g",
+        "description": "Invoke ALEPH v0.7.0 pure-Rust standard library helpers (list, cbor_hex, msgpack_hex, ws_accept, digest, relu, sigmoid, gelu, softmax).",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "op": {
+                    "type": "string",
+                    "description": "Stdlib operation name (e.g. 'list', 'cbor_hex', 'msgpack_hex', 'ws_accept', 'digest', 'relu', 'sigmoid', 'gelu', 'softmax')."
+                  },
+                  "args": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "String arguments passed to the stdlib operation."
+                  }
+                },
+                "required": [
+                  "op"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Tool execution result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "output": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/tools/aleph_run": {
       "post": {
         "operationId": "aleph_run",
-        "summary": "Verify and execute ALEPH code on the built-in bytecode VM (exact checked i64 + BigInt, native Math & Logic builtins). Re",
-        "description": "Verify and execute ALEPH code on the built-in bytecode VM (exact checked i64 + BigInt, native Math & Logic builtins). Refuses execution if proofs are refuted or unit/type errors exist.",
+        "summary": "Verify and execute ALEPH code on the built-in flat-arena bytecode VM (exact checked i64 + BigInt, native Math/Logic/ML b",
+        "description": "Verify and execute ALEPH code on the built-in flat-arena bytecode VM (exact checked i64 + BigInt, native Math/Logic/ML builtins). Refuses execution if proofs are refuted or unit/type errors exist.",
         "requestBody": {
           "required": true,
           "content": {
@@ -562,8 +918,8 @@
     "/tools/aleph_audit": {
       "post": {
         "operationId": "aleph_audit",
-        "summary": "Report ALEPH binary size vs the 10 MB core target, zero-dependency status, and implemented Math/Logic/IR/Domain modules.",
-        "description": "Report ALEPH binary size vs the 10 MB core target, zero-dependency status, and implemented Math/Logic/IR/Domain modules.",
+        "summary": "Report ALEPH binary size vs the 10 MB core target, zero-dependency status, and implemented Math/Logic/Stdlib/Codegen/IR/",
+        "description": "Report ALEPH binary size vs the 10 MB core target, zero-dependency status, and implemented Math/Logic/Stdlib/Codegen/IR/Domain modules.",
         "requestBody": {
           "required": true,
           "content": {

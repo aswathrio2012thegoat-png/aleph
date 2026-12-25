@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Universal installer for the ALEPH v0.6.0 AI-Agent Plugin.
+# Universal installer for the ALEPH v0.7.0 AI-Agent Plugin.
 # Builds `aleph` (if needed), installs it to ~/.local/bin/aleph, and prints
 # exact copy-paste MCP snippets (or installs the Agent Skill into ~/.agents/skills/aleph).
 set -euo pipefail
@@ -9,7 +9,7 @@ BIN_DST="${HOME}/.local/bin/aleph"
 SKILL_DST="${HOME}/.agents/skills/aleph"
 
 if [[ ! -x "${REPO_DIR}/target/release/aleph" ]]; then
-  echo "Building ALEPH release binary (~1.23 MB, zero external deps)..."
+  echo "Building ALEPH release binary (~1.46 MB, zero external deps)..."
   (cd "${REPO_DIR}" && cargo build --release)
 fi
 

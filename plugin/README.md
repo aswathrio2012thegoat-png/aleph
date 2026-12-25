@@ -1,6 +1,6 @@
-# ALEPH Universal AI-Agent Plugin (`v0.6.0`)
+# ALEPH Universal AI-Agent Plugin (`v0.7.0`)
 
-One `1.230 MB` (`1.173 MiB`) zero-dependency binary gives **every** major AI agent framework native access to sound formal verification, pure-Rust Math & Logic/SAT engines, Universal `IR1`, AST-lossless `@ALC1` compression, semantic necessity pruning, and watertight Sculta-Pipe 3D CAD.
+One `1.456 MB` (`1.388 MiB`) zero-dependency binary gives **every** major AI agent framework native access to sound parallel formal verification, `@ALEPH-CERT-1` proof certificates, 12 stdlib domains, 6 production codegen targets (`c`, `rust`, binary `wasm`, `wat`, `python`, `ts`), pure-Rust Math & Logic/SAT engines, Universal `IR1`, AST-lossless `@ALC1` compression, semantic necessity pruning, agent refinement/fuzz/search tools (**19 MCP tools**), and watertight Sculta-Pipe 3D CAD.
 
 ## Quick Install
 ```bash

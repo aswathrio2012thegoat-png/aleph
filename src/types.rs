@@ -1054,6 +1054,22 @@ impl Checker {
                     arg_units.push(self.check_expr_units(&a.value, env, vars, dec_ctx, consume));
                 }
 
+                // Explicit typed holes for iterative partial-program generation
+                if name == "hole" {
+                    let label = match args.first().map(|a| &a.value.kind) {
+                        Some(ExprKind::Str(s)) => s.as_str(),
+                        _ => "unnamed",
+                    };
+                    self.proofs.push(ProofRecord {
+                        label: format!("hole {}", label),
+                        status: ProofStatus::Unproved,
+                        method: "Hole",
+                        span: expr.span,
+                        detail: format!("incomplete program hole('{}') must be filled before release", label),
+                    });
+                    return Unit::NONE;
+                }
+
                 // Automatic domain proof obligations for partial math functions
                 if name == "sqrt" && args.len() == 1 {
                     let ge0 = Expr::new(
