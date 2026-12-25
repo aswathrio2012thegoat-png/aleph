@@ -31,6 +31,7 @@ impl VerificationReport {
 struct VarInfo {
     unit: Unit,
     is_int: bool,
+    is_str: bool,
     is_list: bool,
     list_len: Option<usize>,
     owned: bool,
@@ -42,6 +43,15 @@ struct FnSig {
     params: Vec<Param>,
     ret_unit: Unit,
     ret_is_int: bool,
+    ret_is_str: bool,
+}
+
+#[derive(Debug, Clone)]
+struct PostCtx {
+    fn_name: String,
+    posts: Vec<Expr>,
+    ret_unit: Option<Unit>,
+    ret_range: Option<(f64, f64)>,
 }
 
 pub fn verify_program(prog: &Program) -> VerificationReport {
@@ -50,6 +60,7 @@ pub fn verify_program(prog: &Program) -> VerificationReport {
         diagnostics: Vec::new(),
         fn_sigs: HashMap::new(),
         type_aliases: HashMap::new(),
+        post_ctx: None,
     };
     checker.run(prog);
     VerificationReport {
@@ -63,11 +74,15 @@ struct Checker {
     diagnostics: Vec<Diagnostic>,
     fn_sigs: HashMap<String, FnSig>,
     type_aliases: HashMap<String, TypeExpr>,
+    post_ctx: Option<PostCtx>,
 }
 
 impl Checker {
     fn run(&mut self, prog: &Program) {
         // Pass 1: collect type aliases and function signatures
+        let mut fn_names = Vec::new();
+        let mut fn_idx: HashMap<String, usize> = HashMap::new();
+        let mut fn_spans: HashMap<String, Span> = HashMap::new();
         for item in &prog.items {
             match item {
                 Item::TypeAlias(ta) => {
@@ -76,12 +91,53 @@ impl Checker {
                 Item::Fn(f) => {
                     let ret_unit = f.ret.as_ref().and_then(|t| t.unit).unwrap_or(Unit::NONE);
                     let ret_is_int = f.ret.as_ref().map(|t| matches!(t.kind, TypeKind::Int)).unwrap_or(false);
+                    let ret_is_str = f.ret.as_ref().map(|t| matches!(t.kind, TypeKind::Str)).unwrap_or(false);
                     self.fn_sigs.insert(
                         f.name.clone(),
-                        FnSig { params: f.params.clone(), ret_unit, ret_is_int },
+                        FnSig { params: f.params.clone(), ret_unit, ret_is_int, ret_is_str },
                     );
+                    if !fn_idx.contains_key(&f.name) {
+                        fn_idx.insert(f.name.clone(), fn_names.len());
+                        fn_names.push(f.name.clone());
+                        fn_spans.insert(f.name.clone(), f.span);
+                    }
                 }
                 _ => {}
+            }
+        }
+
+        // H7: Detect mutual recursion SCCs via Math Engine Graph::tarjan_scc
+        if fn_names.len() > 1 {
+            let mut g = crate::math::discrete_adv::Graph::new(fn_names.len(), true);
+            for item in &prog.items {
+                if let Item::Fn(f) = item {
+                    let u = fn_idx[&f.name];
+                    let mut calls = HashSet::new();
+                    collect_block_calls(&f.body, &mut calls);
+                    for c in calls {
+                        if let Some(&v) = fn_idx.get(&c) {
+                            let _ = g.add_edge(u, v, 1.0);
+                        }
+                    }
+                }
+            }
+            for scc in g.tarjan_scc() {
+                if scc.len() > 1 {
+                    let names: Vec<String> = scc.iter().map(|&i| fn_names[i].clone()).collect();
+                    let sp = fn_spans.get(&names[0]).copied().unwrap_or_default();
+                    self.diagnostics.push(Diagnostic::error(
+                        "E211",
+                        sp,
+                        format!("mutual recursion cycle {:?} is not proved terminating", names),
+                    ));
+                    self.proofs.push(ProofRecord {
+                        label: format!("totality mutual SCC {:?}", names),
+                        status: ProofStatus::Refuted,
+                        method: "TarjanSCC",
+                        span: sp,
+                        detail: "mutual recursion cycles require a verified joint ranking function".into(),
+                    });
+                }
             }
         }
 
@@ -105,7 +161,10 @@ impl Checker {
         if let TypeKind::Named(name) = &ty.kind {
             if let Some(aliased) = self.type_aliases.get(name) {
                 let mut r = aliased.clone();
-                if ty.unit.is_some() { r.unit = ty.unit; }
+                if ty.unit.is_some() {
+                    r.unit = ty.unit;
+                    r.unit_scale = ty.unit_scale;
+                }
                 if ty.refine.is_some() { r.refine = ty.refine.clone(); }
                 if ty.owned { r.owned = true; }
                 return r;
@@ -117,14 +176,26 @@ impl Checker {
     fn bind_param(&mut self, p: &Param, env: &mut Env, vars: &mut HashMap<String, VarInfo>) {
         let ty = self.resolve_type(&p.ty);
         let is_int = matches!(ty.kind, TypeKind::Int);
+        let is_str = matches!(ty.kind, TypeKind::Str);
         let is_list = matches!(ty.kind, TypeKind::List(_));
         let unit = ty.unit.unwrap_or(Unit::NONE);
+        let scale = ty.unit_scale.unwrap_or(1.0);
         if let Some(ref r) = ty.refine {
             match r {
                 Refine::Range(lo_e, hi_e) => {
-                    let lo = as_num(lo_e).unwrap_or(f64::NEG_INFINITY);
-                    let hi = as_num(hi_e).unwrap_or(f64::INFINITY);
-                    env.bind_interval(&p.name, Interval::new(lo, hi), is_int);
+                    let lo_raw = as_num(lo_e).unwrap_or(f64::NEG_INFINITY);
+                    let hi_raw = as_num(hi_e).unwrap_or(f64::INFINITY);
+                    let lo = if lo_raw.is_finite() { lo_raw * scale } else { lo_raw };
+                    let hi = if hi_raw.is_finite() { hi_raw * scale } else { hi_raw };
+                    if lo > hi {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E210",
+                            p.span,
+                            format!("empty refinement range [{}, {}] on parameter '{}'", lo_raw, hi_raw, p.name),
+                        ));
+                    } else {
+                        env.bind_interval(&p.name, Interval::new(lo, hi), is_int);
+                    }
                 }
                 Refine::Pred(vname, pred) => {
                     let renamed = rename_var(pred, vname, &p.name);
@@ -137,7 +208,7 @@ impl Checker {
         }
         vars.insert(
             p.name.clone(),
-            VarInfo { unit, is_int, is_list, list_len: None, owned: ty.owned, moved: false },
+            VarInfo { unit, is_int, is_str, is_list, list_len: None, owned: ty.owned, moved: false },
         );
     }
 
@@ -148,12 +219,69 @@ impl Checker {
             self.bind_param(param, &mut env, &mut vars);
         }
         for pre in &p.pres {
+            let _ = self.check_expr_units(pre, &mut env, &mut vars, None, false);
             env.assume(pre);
         }
         // Check unit soundness inside goal
         let _ = self.check_expr_units(&p.goal, &mut env, &mut vars, None, false);
         let rec = prove_expr(&p.goal, &env, &format!("theorem {}", p.name));
         self.proofs.push(rec);
+    }
+
+    fn check_return_value(&mut self, ctx: &PostCtx, val_unit: Unit, val_opt: Option<&Expr>, env: &Env, span: Span) {
+        if let Some(expected_u) = ctx.ret_unit {
+            if val_unit != expected_u && val_opt.is_some() {
+                self.diagnostics.push(Diagnostic::error(
+                    "E201",
+                    span,
+                    format!("return unit mismatch in '{}': expected [{}], got [{}]", ctx.fn_name, expected_u, val_unit),
+                ));
+            }
+        }
+        if let (Some((lo, hi)), Some(be)) = (ctx.ret_range, val_opt) {
+            let iv = eval_interval(be, env);
+            if lo.is_finite() {
+                let g = Expr::new(
+                    ExprKind::Binary {
+                        op: BinOp::Ge,
+                        lhs: Box::new(be.clone()),
+                        rhs: Box::new(Expr::new(ExprKind::Float(lo, None), span)),
+                    },
+                    span,
+                );
+                let mut rec = prove_expr(&g, env, &format!("return lower bound {}", ctx.fn_name));
+                if rec.status == ProofStatus::Unproved && iv.lo >= lo {
+                    rec.status = ProofStatus::Proved;
+                    rec.method = "Interval";
+                }
+                self.proofs.push(rec);
+            }
+            if hi.is_finite() {
+                let g = Expr::new(
+                    ExprKind::Binary {
+                        op: BinOp::Le,
+                        lhs: Box::new(be.clone()),
+                        rhs: Box::new(Expr::new(ExprKind::Float(hi, None), span)),
+                    },
+                    span,
+                );
+                let mut rec = prove_expr(&g, env, &format!("return upper bound {}", ctx.fn_name));
+                if rec.status == ProofStatus::Unproved && iv.hi <= hi {
+                    rec.status = ProofStatus::Proved;
+                    rec.method = "Interval";
+                }
+                self.proofs.push(rec);
+            }
+        }
+        for post in &ctx.posts {
+            let goal = if let Some(be) = val_opt {
+                let subst = subst_expr(post, "result", be);
+                prove_expr(&subst, env, &format!("postcondition {}", ctx.fn_name))
+            } else {
+                prove_expr(post, env, &format!("postcondition {}", ctx.fn_name))
+            };
+            self.proofs.push(goal);
+        }
     }
 
     fn check_fn(&mut self, f: &FnDecl, base_env: &Env, base_vars: &HashMap<String, VarInfo>) {
@@ -182,76 +310,49 @@ impl Checker {
             self.proofs.push(rec);
         }
 
-        let (body_unit, body_expr) = self.check_block(&f.body, &mut env, &mut vars, dec_ctx.as_ref());
-
-        // Check return unit compatibility
+        let mut ret_unit = None;
+        let mut ret_range = None;
         if let Some(ret_ty) = &f.ret {
             let ret_resolved = self.resolve_type(ret_ty);
-            if let Some(expected_u) = ret_resolved.unit {
-                if body_unit != expected_u && body_expr.is_some() {
-                    self.diagnostics.push(Diagnostic::error(
-                        "E201",
-                        f.span,
-                        format!(
-                            "return unit mismatch in '{}': expected [{}], got [{}]",
-                            f.name, expected_u, body_unit
-                        ),
-                    ));
-                }
-            }
+            ret_unit = ret_resolved.unit;
+            let scale = ret_resolved.unit_scale.unwrap_or(1.0);
             if let Some(Refine::Range(lo_e, hi_e)) = &ret_resolved.refine {
-                if let Some(be) = &body_expr {
-                    let lo = as_num(lo_e).unwrap_or(f64::NEG_INFINITY);
-                    let hi = as_num(hi_e).unwrap_or(f64::INFINITY);
-                    let iv = eval_interval(be, &env);
-                    if lo.is_finite() {
-                        let g = Expr::new(
-                            ExprKind::Binary {
-                                op: BinOp::Ge,
-                                lhs: Box::new(be.clone()),
-                                rhs: Box::new(Expr::new(ExprKind::Float(lo, None), f.span)),
-                            },
-                            f.span,
-                        );
-                        let mut rec = prove_expr(&g, &env, &format!("return lower bound {}", f.name));
-                        if rec.status == ProofStatus::Unproved && iv.lo >= lo {
-                            rec.status = ProofStatus::Proved;
-                            rec.method = "Interval";
-                        }
-                        self.proofs.push(rec);
-                    }
-                    if hi.is_finite() {
-                        let g = Expr::new(
-                            ExprKind::Binary {
-                                op: BinOp::Le,
-                                lhs: Box::new(be.clone()),
-                                rhs: Box::new(Expr::new(ExprKind::Float(hi, None), f.span)),
-                            },
-                            f.span,
-                        );
-                        let mut rec = prove_expr(&g, &env, &format!("return upper bound {}", f.name));
-                        if rec.status == ProofStatus::Unproved && iv.hi <= hi {
-                            rec.status = ProofStatus::Proved;
-                            rec.method = "Interval";
-                        }
-                        self.proofs.push(rec);
-                    }
+                let lo_r = as_num(lo_e).unwrap_or(f64::NEG_INFINITY);
+                let hi_r = as_num(hi_e).unwrap_or(f64::INFINITY);
+                let lo = if lo_r.is_finite() { lo_r * scale } else { lo_r };
+                let hi = if hi_r.is_finite() { hi_r * scale } else { hi_r };
+                if lo > hi {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E210",
+                        f.span,
+                        format!("empty return refinement range [{}, {}] in '{}'", lo_r, hi_r, f.name),
+                    ));
+                } else {
+                    ret_range = Some((lo, hi));
                 }
             }
         }
 
-        // Check postconditions
-        for post in &f.posts {
-            let goal = if let Some(be) = &body_expr {
-                let subst = subst_expr(post, "result", be);
-                prove_expr(&subst, &env, &format!("postcondition {}", f.name))
-            } else {
-                prove_expr(post, &env, &format!("postcondition {}", f.name))
-            };
-            self.proofs.push(goal);
-        }
+        let prev_post = self.post_ctx.replace(PostCtx {
+            fn_name: f.name.clone(),
+            posts: f.posts.clone(),
+            ret_unit,
+            ret_range,
+        });
 
-        // Check owned resources were not leaked (informational warning if unused)
+        let (body_unit, body_expr) = self.check_block(&f.body, &mut env, &mut vars, dec_ctx.as_ref());
+
+        // C6: Check tail expression ONLY if body has a reachable tail (explicit `return`s are checked on the fly!)
+        if let Some(ctx) = self.post_ctx.take() {
+            if let Some(be) = &body_expr {
+                self.check_return_value(&ctx, body_unit, Some(be), &env, f.span);
+            } else if !f.posts.is_empty() && !block_always_returns(&f.body) {
+                self.check_return_value(&ctx, body_unit, None, &env, f.span);
+            }
+        }
+        self.post_ctx = prev_post;
+
+        // Check owned resources were not leaked
         for (vname, vi) in &vars {
             if vi.owned && !vi.moved && f.params.iter().any(|p| p.name == *vname) {
                 self.proofs.push(ProofRecord {
@@ -299,7 +400,9 @@ impl Checker {
                     } else if iv.is_bounded() {
                         env.bind_interval(name, iv, is_int);
                     }
-                    vars.insert(name.clone(), VarInfo { unit: u, is_int, is_list: false, list_len: None, owned: false, moved: false });
+                    let is_str = ty.as_ref().map(|t| matches!(t.kind, TypeKind::Str)).unwrap_or(false)
+                        || matches!(init.kind, ExprKind::Str(_));
+                    vars.insert(name.clone(), VarInfo { unit: u, is_int, is_str, is_list: false, list_len: None, owned: false, moved: false });
                 }
                 DomainEntry::Invariant { cond, .. } => {
                     invariants.push(cond.clone());
@@ -430,44 +533,149 @@ impl Checker {
                     self.proofs.push(rec);
                     env.assume(cond);
                 }
-                Stmt::Return { value, .. } => {
-                    if let Some(v) = value {
-                        let _ = self.check_expr_units(v, env, vars, dec_ctx, false);
+                Stmt::Return { value, span } => {
+                    let ru = if let Some(v) = value {
+                        self.check_expr_units(v, env, vars, dec_ctx, false)
+                    } else {
+                        Unit::NONE
+                    };
+                    if let Some(ctx) = self.post_ctx.clone() {
+                        self.check_return_value(&ctx, ru, value.as_ref(), env, *span);
                     }
                 }
                 Stmt::Out { value, .. } => {
                     let _ = self.check_expr_units(value, env, vars, dec_ctx, false);
                 }
-                Stmt::For { var, start, end, inclusive, inv, body, .. } => {
+                Stmt::For { var, start, end, inclusive, inv, body, span } => {
                     let _ = self.check_expr_units(start, env, vars, dec_ctx, false);
                     let _ = self.check_expr_units(end, env, vars, dec_ctx, false);
                     let s_iv = eval_interval(start, env);
                     let e_iv = eval_interval(end, env);
+                    let mut assigned = std::collections::BTreeSet::new();
+                    collect_assigned_vars(body, &mut assigned);
+
+                    // 1. Entry check for invariant (before loop executes)
+                    let mut entry_proved = false;
+                    if let Some(i) = inv {
+                        let mut e_env = env.clone();
+                        if s_iv.lo.is_finite() {
+                            e_env.bind_interval(var, Interval::point(s_iv.lo), true);
+                        }
+                        let rec = prove_expr(i, &e_env, "loop invariant (entry)");
+                        entry_proved = rec.status == ProofStatus::Proved;
+                        self.proofs.push(rec);
+                    }
+
+                    // 2. Inductive step: havoc all mutated variables, assume invariant, check body, re-prove invariant!
                     let mut lenv = env.clone();
-                    let mut lvars = vars.clone();
+                    for m in &assigned {
+                        lenv.havoc(m);
+                    }
                     if s_iv.lo.is_finite() && e_iv.hi.is_finite() {
                         let hi = if *inclusive { e_iv.hi } else { (e_iv.hi - 1.0).max(s_iv.lo) };
                         lenv.bind_interval(var, Interval::new(s_iv.lo, hi), true);
                     }
-                    lvars.insert(var.clone(), VarInfo { unit: Unit::NONE, is_int: true, is_list: false, list_len: None, owned: false, moved: false });
                     if let Some(i) = inv {
-                        let rec = prove_expr(i, &lenv, "loop invariant");
-                        self.proofs.push(rec);
-                        lenv.assume(i);
-                    }
-                    let _ = self.check_block(body, &mut lenv, &mut lvars, dec_ctx);
-                }
-                Stmt::While { cond, inv, body, .. } => {
-                    let _ = self.check_expr_units(cond, env, vars, dec_ctx, false);
-                    let mut lenv = env.clone();
-                    lenv.assume(cond);
-                    if let Some(i) = inv {
-                        let rec = prove_expr(i, &lenv, "while invariant");
-                        self.proofs.push(rec);
                         lenv.assume(i);
                     }
                     let mut lvars = vars.clone();
+                    lvars.insert(var.clone(), VarInfo { unit: Unit::NONE, is_int: true, is_str: false, is_list: false, list_len: None, owned: false, moved: false });
                     let _ = self.check_block(body, &mut lenv, &mut lvars, dec_ctx);
+
+                    // H6: Reject moving any outer `own` variable inside a loop body
+                    for (vname, outer_vi) in vars.iter() {
+                        if outer_vi.owned && !outer_vi.moved && lvars.get(vname).map(|v| v.moved).unwrap_or(false) {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E204",
+                                *span,
+                                format!("cannot consume owned resource '{}' inside a loop", vname),
+                            ));
+                            self.proofs.push(ProofRecord {
+                                label: format!("linearity loop {}", vname),
+                                status: ProofStatus::Refuted,
+                                method: "Linearity",
+                                span: *span,
+                                detail: format!("owned resource '{}' would be moved across loop iterations", vname),
+                            });
+                        }
+                    }
+
+                    let mut step_proved = false;
+                    if let Some(i) = inv {
+                        let rec = prove_expr(i, &lenv, "loop invariant (inductive step)");
+                        step_proved = rec.status == ProofStatus::Proved;
+                        self.proofs.push(rec);
+                    }
+
+                    // 3. Post-loop abstract state: havoc ALL mutated variables; only assume `inv` if entry + step proved!
+                    for m in &assigned {
+                        env.havoc(m);
+                    }
+                    if let Some(i) = inv {
+                        if entry_proved && step_proved {
+                            env.assume(i);
+                        }
+                    }
+                }
+                Stmt::While { cond, inv, body, span } => {
+                    let _ = self.check_expr_units(cond, env, vars, dec_ctx, false);
+                    let mut assigned = std::collections::BTreeSet::new();
+                    collect_assigned_vars(body, &mut assigned);
+
+                    // 1. Entry check for invariant (loop may execute 0 times!)
+                    let mut entry_proved = false;
+                    if let Some(i) = inv {
+                        let rec = prove_expr(i, env, "while invariant (entry)");
+                        entry_proved = rec.status == ProofStatus::Proved;
+                        self.proofs.push(rec);
+                    }
+
+                    // 2. Inductive step: havoc mutated vars, assume invariant AND loop condition
+                    let mut lenv = env.clone();
+                    for m in &assigned {
+                        lenv.havoc(m);
+                    }
+                    if let Some(i) = inv {
+                        lenv.assume(i);
+                    }
+                    lenv.assume(cond);
+                    let mut lvars = vars.clone();
+                    let _ = self.check_block(body, &mut lenv, &mut lvars, dec_ctx);
+
+                    for (vname, outer_vi) in vars.iter() {
+                        if outer_vi.owned && !outer_vi.moved && lvars.get(vname).map(|v| v.moved).unwrap_or(false) {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E204",
+                                *span,
+                                format!("cannot consume owned resource '{}' inside a while loop", vname),
+                            ));
+                            self.proofs.push(ProofRecord {
+                                label: format!("linearity while {}", vname),
+                                status: ProofStatus::Refuted,
+                                method: "Linearity",
+                                span: *span,
+                                detail: format!("owned resource '{}' would be moved across loop iterations", vname),
+                            });
+                        }
+                    }
+
+                    let mut step_proved = false;
+                    if let Some(i) = inv {
+                        let rec = prove_expr(i, &lenv, "while invariant (inductive step)");
+                        step_proved = rec.status == ProofStatus::Proved;
+                        self.proofs.push(rec);
+                    }
+
+                    // 3. Post-loop abstract state: havoc mutated vars, assume !cond, assume inv only if inductive!
+                    for m in &assigned {
+                        env.havoc(m);
+                    }
+                    if let Some(i) = inv {
+                        if entry_proved && step_proved {
+                            env.assume(i);
+                        }
+                    }
+                    env.assume(&negate_cond(cond));
                 }
                 Stmt::Expr { expr, .. } => {
                     let _ = self.check_expr_units(expr, env, vars, dec_ctx, false);
@@ -489,15 +697,50 @@ impl Checker {
         vars: &mut HashMap<String, VarInfo>,
         dec_ctx: Option<&(String, Expr)>,
     ) {
-        let u = self.check_expr_units(&l.init, env, vars, dec_ctx, false);
+        // H6: Transfer ownership if initializing a binding directly from an owned variable (`let g = h`)
+        let mut transferred_owned = false;
+        if let ExprKind::Var(src_name) = &l.init.kind {
+            if let Some(src_vi) = vars.get_mut(src_name) {
+                if src_vi.owned {
+                    if src_vi.moved {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E204",
+                            l.span,
+                            format!("use-after-move aliasing owned resource '{}'", src_name),
+                        ));
+                        self.proofs.push(ProofRecord {
+                            label: format!("linearity alias {}", src_name),
+                            status: ProofStatus::Refuted,
+                            method: "Linearity",
+                            span: l.span,
+                            detail: format!("owned resource '{}' already moved", src_name),
+                        });
+                    } else {
+                        src_vi.moved = true;
+                        transferred_owned = true;
+                    }
+                }
+            }
+        }
+
+        let u = if transferred_owned {
+            vars.get(match &l.init.kind { ExprKind::Var(n) => n.as_str(), _ => "" })
+                .map(|v| v.unit)
+                .unwrap_or(Unit::NONE)
+        } else {
+            self.check_expr_units(&l.init, env, vars, dec_ctx, false)
+        };
         let is_list = matches!(l.init.kind, ExprKind::List(_));
         let list_len = if let ExprKind::List(es) = &l.init.kind { Some(es.len()) } else { None };
         let mut final_unit = u;
         let mut is_int = matches!(l.init.kind, ExprKind::Int(_, _));
+        let mut is_str = matches!(l.init.kind, ExprKind::Str(_));
 
         if let Some(t) = &l.ty {
             let resolved = self.resolve_type(t);
             is_int = matches!(resolved.kind, TypeKind::Int);
+            is_str = matches!(resolved.kind, TypeKind::Str);
+            let scale = resolved.unit_scale.unwrap_or(1.0);
             if let Some(eu) = resolved.unit {
                 if u != Unit::NONE && eu != u {
                     self.diagnostics.push(Diagnostic::error(
@@ -509,19 +752,29 @@ impl Checker {
                 final_unit = eu;
             }
             if let Some(Refine::Range(lo_e, hi_e)) = &resolved.refine {
-                let lo = as_num(lo_e).unwrap_or(f64::NEG_INFINITY);
-                let hi = as_num(hi_e).unwrap_or(f64::INFINITY);
-                let iv = eval_interval(&l.init, env);
-                if iv.lo < lo || iv.hi > hi {
-                    self.proofs.push(ProofRecord {
-                        label: format!("let {} refinement", l.name),
-                        status: ProofStatus::Refuted,
-                        method: "Interval",
-                        span: l.span,
-                        detail: format!("value range [{:.3}, {:.3}] may escape [{:.3}, {:.3}]", iv.lo, iv.hi, lo, hi),
-                    });
+                let lo_r = as_num(lo_e).unwrap_or(f64::NEG_INFINITY);
+                let hi_r = as_num(hi_e).unwrap_or(f64::INFINITY);
+                let lo = if lo_r.is_finite() { lo_r * scale } else { lo_r };
+                let hi = if hi_r.is_finite() { hi_r * scale } else { hi_r };
+                if lo > hi {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E210",
+                        l.span,
+                        format!("empty refinement range [{}, {}] on let '{}'", lo_raw_fmt(lo_r), lo_raw_fmt(hi_r), l.name),
+                    ));
                 } else {
-                    env.bind_interval(&l.name, Interval::new(lo, hi), is_int);
+                    let iv = eval_interval(&l.init, env);
+                    if iv.lo < lo || iv.hi > hi {
+                        self.proofs.push(ProofRecord {
+                            label: format!("let {} refinement", l.name),
+                            status: ProofStatus::Refuted,
+                            method: "Interval",
+                            span: l.span,
+                            detail: format!("value range [{:.3}, {:.3}] may escape [{:.3}, {:.3}]", iv.lo, iv.hi, lo, hi),
+                        });
+                    } else {
+                        env.bind_interval(&l.name, Interval::new(lo, hi), is_int);
+                    }
                 }
             }
         } else {
@@ -567,9 +820,10 @@ impl Checker {
             VarInfo {
                 unit: final_unit,
                 is_int,
+                is_str,
                 is_list,
                 list_len,
-                owned: l.ty.as_ref().map(|t| t.owned).unwrap_or(false),
+                owned: transferred_owned || l.ty.as_ref().map(|t| t.owned).unwrap_or(false),
                 moved: false,
             },
         );
@@ -658,6 +912,26 @@ impl Checker {
                 let _ = self.check_expr_units(index, env, vars, dec_ctx, false);
                 if let ExprKind::Var(name) = &target.kind {
                     self.check_index_bounds(name, index, env, vars, expr.span);
+                } else if let ExprKind::List(es) = &target.kind {
+                    let len = es.len();
+                    let ge0 = Expr::new(
+                        ExprKind::Binary {
+                            op: BinOp::Ge,
+                            lhs: Box::new((**index).clone()),
+                            rhs: Box::new(Expr::new(ExprKind::Int(0, None), expr.span)),
+                        },
+                        expr.span,
+                    );
+                    let lt_len = Expr::new(
+                        ExprKind::Binary {
+                            op: BinOp::Lt,
+                            lhs: Box::new((**index).clone()),
+                            rhs: Box::new(Expr::new(ExprKind::Int(len as i64, None), expr.span)),
+                        },
+                        expr.span,
+                    );
+                    let goal = Expr::new(ExprKind::Binary { op: BinOp::And, lhs: Box::new(ge0), rhs: Box::new(lt_len) }, expr.span);
+                    self.proofs.push(prove_expr(&goal, env, &format!("bounds check <list>[..len={}]", len)));
                 }
                 self.check_expr_units(target, env, vars, dec_ctx, false)
             }
@@ -683,6 +957,17 @@ impl Checker {
                 let ur = self.check_expr_units(rhs, env, vars, dec_ctx, false);
                 match op {
                     BinOp::Add | BinOp::Sub => {
+                        if *op == BinOp::Add {
+                            let ls = expr_is_str(lhs, vars, &self.fn_sigs);
+                            let rs = expr_is_str(rhs, vars, &self.fn_sigs);
+                            if ls != rs && (ls || rs) {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "E212",
+                                    expr.span,
+                                    "type mismatch in '+': cannot add string and non-string",
+                                ));
+                            }
+                        }
                         if ul != ur && (ul != Unit::NONE || ur != Unit::NONE) {
                             self.diagnostics.push(Diagnostic::error(
                                 "E205",
@@ -694,7 +979,6 @@ impl Checker {
                     }
                     BinOp::Mul => ul.mul(ur).unwrap_or(Unit::NONE),
                     BinOp::Div => {
-                        // Automatic division-by-zero proof obligation!
                         let nz = Expr::new(
                             ExprKind::Binary {
                                 op: BinOp::Ne,
@@ -720,15 +1004,30 @@ impl Checker {
                         ul
                     }
                     BinOp::Pow => {
+                        let rhs_iv = eval_interval(rhs, env);
+                        if rhs_iv.lo < 0.0 {
+                            let nz = Expr::new(
+                                ExprKind::Binary {
+                                    op: BinOp::Ne,
+                                    lhs: lhs.clone(),
+                                    rhs: Box::new(Expr::new(ExprKind::Int(0, None), expr.span)),
+                                },
+                                expr.span,
+                            );
+                            self.proofs.push(prove_expr(&nz, env, "neg-power base != 0"));
+                        }
                         if let Some(k) = as_num(rhs) {
-                            if (k - k.round()).abs() < 1e-12 && k.abs() <= 16.0 {
-                                return ul.pow(k.round() as i8).unwrap_or(Unit::NONE);
+                            if k.fract() == 0.0 && k.abs() <= 16.0 {
+                                return ul.pow(k as i8).unwrap_or(Unit::NONE);
                             }
                         }
                         Unit::NONE
                     }
                     BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                        if ul != ur && ul != Unit::NONE && ur != Unit::NONE {
+                        // C8: Catch unit mismatch against dimensionless non-zero literals (e.g., `1kJ == 1000`).
+                        let l_zero = expr_is_zero_lit(lhs);
+                        let r_zero = expr_is_zero_lit(rhs);
+                        if ul != ur && !((ul == Unit::NONE && l_zero) || (ur == Unit::NONE && r_zero)) {
                             self.diagnostics.push(Diagnostic::error(
                                 "E206",
                                 expr.span,
@@ -822,10 +1121,11 @@ impl Checker {
                     }
                 }
 
-                // Check user function return unit
+                // Check user function parameter units & refinements (H4) and return unit
                 if let Some(sig) = self.fn_sigs.get(name).cloned() {
-                    for (p, au) in sig.params.iter().zip(arg_units.iter()) {
-                        if let Some(eu) = p.ty.unit {
+                    for ((p, a), au) in sig.params.iter().zip(args.iter()).zip(arg_units.iter()) {
+                        let resolved = self.resolve_type(&p.ty);
+                        if let Some(eu) = resolved.unit {
                             if *au != Unit::NONE && *au != eu {
                                 self.diagnostics.push(Diagnostic::error(
                                     "E209",
@@ -835,6 +1135,57 @@ impl Checker {
                                         name, p.name, eu, au
                                     ),
                                 ));
+                            }
+                        }
+                        let scale = resolved.unit_scale.unwrap_or(1.0);
+                        if let Some(ref rf) = resolved.refine {
+                            match rf {
+                                Refine::Range(lo_e, hi_e) => {
+                                    let lo_r = as_num(lo_e).unwrap_or(f64::NEG_INFINITY);
+                                    let hi_r = as_num(hi_e).unwrap_or(f64::INFINITY);
+                                    let lo = if lo_r.is_finite() { lo_r * scale } else { lo_r };
+                                    let hi = if hi_r.is_finite() { hi_r * scale } else { hi_r };
+                                    if lo <= hi {
+                                        if lo.is_finite() {
+                                            let ge = Expr::new(
+                                                ExprKind::Binary {
+                                                    op: BinOp::Ge,
+                                                    lhs: Box::new(a.value.clone()),
+                                                    rhs: Box::new(Expr::new(ExprKind::Float(lo, None), expr.span)),
+                                                },
+                                                expr.span,
+                                            );
+                                            let rec = prove_expr(&ge, env, &format!("arg refine {}::{} >= {}", name, p.name, lo));
+                                            if rec.status == ProofStatus::Refuted {
+                                                self.proofs.push(rec);
+                                            }
+                                        }
+                                        if hi.is_finite() {
+                                            let le = Expr::new(
+                                                ExprKind::Binary {
+                                                    op: BinOp::Le,
+                                                    lhs: Box::new(a.value.clone()),
+                                                    rhs: Box::new(Expr::new(ExprKind::Float(hi, None), expr.span)),
+                                                },
+                                                expr.span,
+                                            );
+                                            let rec = prove_expr(&le, env, &format!("arg refine {}::{} <= {}", name, p.name, hi));
+                                            if rec.status == ProofStatus::Refuted {
+                                                self.proofs.push(rec);
+                                            }
+                                        }
+                                    }
+                                }
+                                Refine::Pred(vname, pred) => {
+                                    let sub1 = subst_expr(pred, vname, &a.value);
+                                    let sub2 = subst_expr(&sub1, "self", &a.value);
+                                    let sub3 = subst_expr(&sub2, &p.name, &a.value);
+                                    let mut rec = prove_expr(&sub3, env, &format!("arg pred {}::{}", name, p.name));
+                                    rec.span = expr.span;
+                                    if rec.status == ProofStatus::Refuted {
+                                        self.proofs.push(rec);
+                                    }
+                                }
                             }
                         }
                     }
@@ -854,17 +1205,44 @@ impl Checker {
                     eenv.assume(&neg);
                     let mut evars = vars.clone();
                     let _ = self.check_block(el, &mut eenv, &mut evars, dec_ctx);
-                    // Merge moved flags conservatively
+                    // H6: Enforce consistent move across if/else branches for outer owned resources
                     for (k, v) in vars.iter_mut() {
-                        if tvars.get(k).map(|x| x.moved).unwrap_or(false)
-                            || evars.get(k).map(|x| x.moved).unwrap_or(false)
-                        {
+                        let tm = tvars.get(k).map(|x| x.moved).unwrap_or(false);
+                        let em = evars.get(k).map(|x| x.moved).unwrap_or(false);
+                        if v.owned && !v.moved && (tm != em) {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E204",
+                                expr.span,
+                                format!("owned resource '{}' consumed on only one branch of if/else", k),
+                            ));
+                            self.proofs.push(ProofRecord {
+                                label: format!("linearity branch {}", k),
+                                status: ProofStatus::Refuted,
+                                method: "Linearity",
+                                span: expr.span,
+                                detail: format!("owned resource '{}' leaked on one branch", k),
+                            });
+                        }
+                        if tm || em {
                             v.moved = true;
                         }
                     }
                 } else {
                     for (k, v) in vars.iter_mut() {
-                        if tvars.get(k).map(|x| x.moved).unwrap_or(false) {
+                        let tm = tvars.get(k).map(|x| x.moved).unwrap_or(false);
+                        if v.owned && !v.moved && tm {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E204",
+                                expr.span,
+                                format!("owned resource '{}' consumed in if without else (leaks on skip)", k),
+                            ));
+                            self.proofs.push(ProofRecord {
+                                label: format!("linearity branch {}", k),
+                                status: ProofStatus::Refuted,
+                                method: "Linearity",
+                                span: expr.span,
+                                detail: format!("owned resource '{}' leaks when condition is false", k),
+                            });
                             v.moved = true;
                         }
                     }
@@ -936,7 +1314,137 @@ pub fn subst_expr(e: &Expr, var: &str, replacement: &Expr) -> Expr {
             },
             sp,
         ),
+        ExprKind::If { cond, then_br, else_br } => Expr::new(
+            ExprKind::If {
+                cond: Box::new(subst_expr(cond, var, replacement)),
+                then_br: subst_block(then_br, var, replacement),
+                else_br: else_br.as_ref().map(|b| subst_block(b, var, replacement)),
+            },
+            sp,
+        ),
+        ExprKind::Block(b) => Expr::new(ExprKind::Block(subst_block(b, var, replacement)), sp),
         _ => e.clone(),
+    }
+}
+
+fn subst_block(b: &Block, var: &str, replacement: &Expr) -> Block {
+    let stmts = b.stmts.iter().map(|s| match s {
+        Stmt::Expr { expr, span } => Stmt::Expr { expr: subst_expr(expr, var, replacement), span: *span },
+        Stmt::Return { value, span } => Stmt::Return { value: value.as_ref().map(|v| subst_expr(v, var, replacement)), span: *span },
+        other => other.clone(),
+    }).collect();
+    let tail = b.tail.as_ref().map(|t| Box::new(subst_expr(t, var, replacement)));
+    Block { stmts, tail, span: b.span }
+}
+
+fn lo_raw_fmt(v: f64) -> String {
+    if v.is_infinite() { if v.is_sign_negative() { "-inf".into() } else { "inf".into() } }
+    else { format!("{}", v) }
+}
+
+fn expr_is_zero_lit(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Int(0, None) => true,
+        ExprKind::Float(v, None) => *v == 0.0,
+        _ => false,
+    }
+}
+
+fn expr_is_str(e: &Expr, vars: &HashMap<String, VarInfo>, fn_sigs: &HashMap<String, FnSig>) -> bool {
+    match &e.kind {
+        ExprKind::Str(_) => true,
+        ExprKind::Var(n) => vars.get(n).map(|v| v.is_str).unwrap_or(false),
+        ExprKind::NamedCall { name, .. } => {
+            name == "sha256_hex" || fn_sigs.get(name).map(|s| s.ret_is_str).unwrap_or(false)
+        }
+        _ => false,
+    }
+}
+
+fn block_always_returns(b: &Block) -> bool {
+    for s in &b.stmts {
+        if matches!(s, Stmt::Return { .. }) {
+            return true;
+        }
+        if let Stmt::Expr { expr: Expr { kind: ExprKind::If { then_br, else_br: Some(el), .. }, .. }, .. } = s {
+            if block_always_returns(then_br) && block_always_returns(el) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn collect_assigned_vars(b: &Block, out: &mut std::collections::BTreeSet<String>) {
+    for s in &b.stmts {
+        match s {
+            Stmt::Assign { name, .. } => { out.insert(name.clone()); }
+            Stmt::For { body, .. } | Stmt::While { body, .. } => collect_assigned_vars(body, out),
+            Stmt::Expr { expr, .. } => collect_expr_assigned(expr, out),
+            _ => {}
+        }
+    }
+    if let Some(t) = &b.tail {
+        collect_expr_assigned(t, out);
+    }
+}
+
+fn collect_expr_assigned(e: &Expr, out: &mut std::collections::BTreeSet<String>) {
+    match &e.kind {
+        ExprKind::If { then_br, else_br, .. } => {
+            collect_assigned_vars(then_br, out);
+            if let Some(el) = else_br { collect_assigned_vars(el, out); }
+        }
+        ExprKind::Block(b) => collect_assigned_vars(b, out),
+        _ => {}
+    }
+}
+
+fn collect_block_calls(b: &Block, out: &mut HashSet<String>) {
+    for s in &b.stmts {
+        match s {
+            Stmt::Let(l) => collect_expr_calls(&l.init, out),
+            Stmt::Assign { index, value, .. } => {
+                if let Some(i) = index { collect_expr_calls(i, out); }
+                collect_expr_calls(value, out);
+            }
+            Stmt::Assert { cond, .. } => collect_expr_calls(cond, out),
+            Stmt::Return { value, .. } => { if let Some(v) = value { collect_expr_calls(v, out); } }
+            Stmt::Out { value, .. } => collect_expr_calls(value, out),
+            Stmt::For { start, end, body, .. } => {
+                collect_expr_calls(start, out);
+                collect_expr_calls(end, out);
+                collect_block_calls(body, out);
+            }
+            Stmt::While { cond, body, .. } => {
+                collect_expr_calls(cond, out);
+                collect_block_calls(body, out);
+            }
+            Stmt::Expr { expr, .. } => collect_expr_calls(expr, out),
+        }
+    }
+    if let Some(t) = &b.tail {
+        collect_expr_calls(t, out);
+    }
+}
+
+fn collect_expr_calls(e: &Expr, out: &mut HashSet<String>) {
+    match &e.kind {
+        ExprKind::NamedCall { name, args } => {
+            out.insert(name.clone());
+            for a in args { collect_expr_calls(&a.value, out); }
+        }
+        ExprKind::Unary { expr, .. } => collect_expr_calls(expr, out),
+        ExprKind::Binary { lhs, rhs, .. } => { collect_expr_calls(lhs, out); collect_expr_calls(rhs, out); }
+        ExprKind::List(es) => { for x in es { collect_expr_calls(x, out); } }
+        ExprKind::Index { target, index } => { collect_expr_calls(target, out); collect_expr_calls(index, out); }
+        ExprKind::If { cond, then_br, else_br } => {
+            collect_expr_calls(cond, out);
+            collect_block_calls(then_br, out);
+            if let Some(el) = else_br { collect_block_calls(el, out); }
+        }
+        ExprKind::Block(b) => collect_block_calls(b, out),
+        _ => {}
     }
 }
 

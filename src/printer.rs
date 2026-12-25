@@ -14,8 +14,8 @@ pub fn format_program(prog: &Program) -> String {
     out
 }
 
-/// Lossless compact AI wire format (`.alc`).
-/// Drops optional whitespace/comments, encodes frequent keywords & multi-char ops
+/// Compact AI wire format (`.alc`). Lossless over the AST (comments dropped by lexer).
+/// Drops optional whitespace, encodes frequent keywords & multi-char ops
 /// as single-char glyphs, and interns repeated long identifiers (len>=6, count>=2).
 pub fn pack_ai(prog: &Program) -> String {
     let human = format_program(prog);
@@ -139,15 +139,51 @@ pub fn pack_ai(prog: &Program) -> String {
     out
 }
 
+fn is_valid_sym_table_line(s: &str) -> bool {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    trimmed.split(',').all(|tok| {
+        let mut cs = tok.chars();
+        match cs.next() {
+            Some(c) if c.is_ascii_alphabetic() || c == '_' => {
+                cs.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+            }
+            _ => false,
+        }
+    })
+}
+
 pub fn unpack_ai(packed: &str) -> Result<Program, String> {
-    let mut lines = packed.splitn(3, '\n');
-    let header = lines.next().unwrap_or("");
+    let normalized = packed.replace("\r\n", "\n");
+    let Some((header, rest)) = normalized.split_once('\n') else {
+        if normalized.trim() == "@ALC1" {
+            return Ok(Program { items: Vec::new() });
+        }
+        return Err("missing @ALC1 header".to_string());
+    };
     if header.trim() != "@ALC1" {
         return Err("missing @ALC1 header".to_string());
     }
-    let sym_line = lines.next().unwrap_or("");
-    let table: Vec<&str> = if sym_line.is_empty() { Vec::new() } else { sym_line.split(',').collect() };
-    let body = lines.next().unwrap_or("");
+    let (table, body): (Vec<&str>, &str) = if let Some((second, third)) = rest.split_once('\n') {
+        if is_valid_sym_table_line(second) {
+            let tbl = if second.trim().is_empty() {
+                Vec::new()
+            } else {
+                second.split(',').collect()
+            };
+            (tbl, third)
+        } else {
+            (Vec::new(), rest)
+        }
+    } else if is_valid_sym_table_line(rest) && rest.trim().is_empty() {
+        (Vec::new(), "")
+    } else if is_valid_sym_table_line(rest) {
+        return Err("missing @ALC1 program body after symbol table".to_string());
+    } else {
+        (Vec::new(), rest)
+    };
 
     let mut out = String::new();
     let chars: Vec<char> = body.chars().collect();
@@ -206,7 +242,11 @@ pub fn unpack_ai(packed: &str) -> Result<Program, String> {
         i += 1;
     }
 
-    crate::parser::parse(&out).map_err(|d| d.to_string())
+    let prog = crate::parser::parse(&out).map_err(|d| d.to_string())?;
+    if !body.trim().is_empty() && prog.items.is_empty() {
+        return Err("ALC1 body was non-empty but decoded to 0 items".to_string());
+    }
+    Ok(prog)
 }
 
 fn kw_to_glyph(w: &str) -> Option<char> {
@@ -701,7 +741,17 @@ fn format_expr(e: &Expr, out: &mut String, indent: usize) {
             }
         }
         ExprKind::Float(v, u) => {
-            let s = format!("{}", v);
+            let s = if !v.is_finite() {
+                format!("{}", v)
+            } else if v.abs() >= 1e15 || (*v != 0.0 && v.abs() < 1e-4) {
+                format!("{:e}", v)
+            } else {
+                let mut t = format!("{}", v);
+                if !t.contains('.') && !t.contains('e') && !t.contains('E') {
+                    t.push_str(".0");
+                }
+                t
+            };
             out.push_str(&s);
             if let Some((unit, _)) = u {
                 out.push_str(&unit_suffix_hint(*unit));

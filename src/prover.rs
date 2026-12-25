@@ -50,12 +50,63 @@ impl Interval {
         0.5 * (self.lo + self.hi)
     }
 
+    #[inline]
+    fn widen_down(x: f64) -> f64 {
+        if x.is_finite() { x.next_down() } else { x }
+    }
+    #[inline]
+    fn widen_up(x: f64) -> f64 {
+        if x.is_finite() { x.next_up() } else { x }
+    }
+    #[inline]
+    fn is_exact_small_int(x: f64) -> bool {
+        x.is_finite() && x.fract() == 0.0 && x.abs() <= 67_108_864.0 // 2^26: product exact in f64
+    }
+    #[inline]
+    fn is_exact_add_int(x: f64) -> bool {
+        x.is_finite() && x.fract() == 0.0 && x.abs() <= 4_503_599_627_370_496.0 // 2^52: sum/diff exact in f64
+    }
+    #[inline]
+    fn is_exact_pow2(x: f64) -> bool {
+        if !x.is_finite() || x == 0.0 {
+            return false;
+        }
+        let bits = x.to_bits();
+        let exp = ((bits >> 52) & 0x7ff) as i32;
+        let frac = bits & 0x000f_ffff_ffff_ffff;
+        frac == 0 && (100..=1900).contains(&exp)
+    }
+    #[inline]
+    fn is_exact_mul_pair(a: f64, b: f64) -> bool {
+        if a == 0.0 || b == 0.0 {
+            return true;
+        }
+        if Self::is_exact_small_int(a) && Self::is_exact_small_int(b) {
+            return true;
+        }
+        if (Self::is_exact_pow2(a) && b.is_finite()) || (Self::is_exact_pow2(b) && a.is_finite()) {
+            let p = a * b;
+            return p.is_finite() && (p == 0.0 || p.is_normal());
+        }
+        false
+    }
+
     pub fn add(self, o: Interval) -> Interval {
-        Interval { lo: self.lo + o.lo, hi: self.hi + o.hi }
+        let lo = self.lo + o.lo;
+        let hi = self.hi + o.hi;
+        Interval {
+            lo: if Self::is_exact_add_int(self.lo) && Self::is_exact_add_int(o.lo) { lo } else { Self::widen_down(lo) },
+            hi: if Self::is_exact_add_int(self.hi) && Self::is_exact_add_int(o.hi) { hi } else { Self::widen_up(hi) },
+        }
     }
 
     pub fn sub(self, o: Interval) -> Interval {
-        Interval { lo: self.lo - o.hi, hi: self.hi - o.lo }
+        let lo = self.lo - o.hi;
+        let hi = self.hi - o.lo;
+        Interval {
+            lo: if Self::is_exact_add_int(self.lo) && Self::is_exact_add_int(o.hi) { lo } else { Self::widen_down(lo) },
+            hi: if Self::is_exact_add_int(self.hi) && Self::is_exact_add_int(o.lo) { hi } else { Self::widen_up(hi) },
+        }
     }
 
     pub fn neg(self) -> Interval {
@@ -63,67 +114,92 @@ impl Interval {
     }
 
     pub fn mul(self, o: Interval) -> Interval {
-        if !self.is_bounded() || !o.is_bounded() {
-            // Careful handling of infinities and zero
-            let corners = [
-                mul_inf(self.lo, o.lo),
-                mul_inf(self.lo, o.hi),
-                mul_inf(self.hi, o.lo),
-                mul_inf(self.hi, o.hi),
-            ];
-            let lo = corners.iter().cloned().fold(f64::INFINITY, f64::min);
-            let hi = corners.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-            return Interval { lo, hi };
-        }
-        let p = [self.lo * o.lo, self.lo * o.hi, self.hi * o.lo, self.hi * o.hi];
-        Interval {
-            lo: p.iter().cloned().fold(f64::INFINITY, f64::min),
-            hi: p.iter().cloned().fold(f64::NEG_INFINITY, f64::max),
-        }
+        let mul_exact = |a: f64, b: f64| -> (f64, f64) {
+            let p = mul_inf(a, b);
+            if Self::is_exact_mul_pair(a, b) {
+                (p, p)
+            } else {
+                (Self::widen_down(p), Self::widen_up(p))
+            }
+        };
+        let corners = [
+            mul_exact(self.lo, o.lo),
+            mul_exact(self.lo, o.hi),
+            mul_exact(self.hi, o.lo),
+            mul_exact(self.hi, o.hi),
+        ];
+        let lo = corners.iter().map(|c| c.0).fold(f64::INFINITY, f64::min);
+        let hi = corners.iter().map(|c| c.1).fold(f64::NEG_INFINITY, f64::max);
+        Interval { lo, hi }
     }
 
     pub fn div(self, o: Interval) -> Option<Interval> {
-        if o.contains_zero() {
+        if o.contains_zero() || o.lo.is_nan() || o.hi.is_nan() {
             return None;
         }
-        let inv = Interval { lo: 1.0 / o.hi, hi: 1.0 / o.lo };
-        Some(self.mul(inv))
+        let inv_lo = if Self::is_exact_pow2(o.hi) { 1.0 / o.hi } else { Self::widen_down(1.0 / o.hi) };
+        let inv_hi = if Self::is_exact_pow2(o.lo) { 1.0 / o.lo } else { Self::widen_up(1.0 / o.lo) };
+        Some(self.mul(Interval { lo: inv_lo, hi: inv_hi }))
     }
 
     pub fn pow_const(self, k: f64) -> Interval {
-        if (k - k.round()).abs() < 1e-12 && k >= 0.0 && k <= 20.0 {
-            let n = k.round() as i32;
+        if !k.is_finite() {
+            return Interval::ALL;
+        }
+        if k < 0.0 && self.contains_zero() {
+            return Interval::ALL;
+        }
+        if k.fract() == 0.0 && k >= 0.0 && k <= 20.0 {
+            let n = k as i32;
             if n == 0 {
                 return Interval::point(1.0);
             }
+            if n == 1 {
+                return self;
+            }
             if n % 2 == 0 {
                 if self.lo >= 0.0 {
-                    Interval { lo: self.lo.powi(n), hi: self.hi.powi(n) }
+                    let lo = self.lo.powi(n);
+                    let hi = self.hi.powi(n);
+                    let ex_lo = Self::is_exact_small_int(self.lo) && n <= 2;
+                    let ex_hi = Self::is_exact_small_int(self.hi) && n <= 2;
+                    Interval {
+                        lo: if ex_lo { lo } else { Self::widen_down(lo) },
+                        hi: if ex_hi { hi } else { Self::widen_up(hi) },
+                    }
                 } else if self.hi <= 0.0 {
-                    Interval { lo: self.hi.powi(n), hi: self.lo.powi(n) }
+                    let lo = self.hi.powi(n);
+                    let hi = self.lo.powi(n);
+                    let ex_lo = Self::is_exact_small_int(self.hi) && n <= 2;
+                    let ex_hi = Self::is_exact_small_int(self.lo) && n <= 2;
+                    Interval {
+                        lo: if ex_lo { lo } else { Self::widen_down(lo) },
+                        hi: if ex_hi { hi } else { Self::widen_up(hi) },
+                    }
                 } else {
                     let m = self.lo.abs().max(self.hi.abs());
-                    Interval { lo: 0.0, hi: m.powi(n) }
+                    let hi = m.powi(n);
+                    Interval { lo: 0.0, hi: if Self::is_exact_small_int(m) && n <= 2 { hi } else { Self::widen_up(hi) } }
                 }
             } else {
-                Interval { lo: self.lo.powi(n), hi: self.hi.powi(n) }
+                Interval { lo: Self::widen_down(self.lo.powi(n)), hi: Self::widen_up(self.hi.powi(n)) }
             }
-        } else if self.lo >= 0.0 {
+        } else if self.lo > 0.0 || (self.lo == 0.0 && k > 0.0) {
             let a = self.lo.powf(k);
             let b = self.hi.powf(k);
-            Interval { lo: a.min(b), hi: a.max(b) }
+            Interval { lo: Self::widen_down(a.min(b)), hi: Self::widen_up(a.max(b)) }
         } else {
             Interval::ALL
         }
     }
 
     pub fn sqrt(self) -> Option<Interval> {
-        if self.hi < 0.0 {
+        if self.lo < 0.0 || self.lo.is_nan() || self.hi.is_nan() {
             return None;
         }
-        let lo = self.lo.max(0.0).sqrt();
-        let hi = self.hi.sqrt();
-        Some(Interval { lo, hi })
+        let lo = if self.lo == 0.0 { 0.0 } else { Self::widen_down(self.lo.sqrt()) };
+        let hi = if self.hi == 0.0 { 0.0 } else { Self::widen_up(self.hi.sqrt()) };
+        Some(Interval { lo: lo.max(0.0), hi })
     }
 
     pub fn abs(self) -> Interval {
@@ -140,18 +216,24 @@ impl Interval {
         if !self.is_bounded() || self.width() >= std::f64::consts::TAU {
             return Interval::new(-1.0, 1.0);
         }
-        let mut lo = self.lo.sin().min(self.hi.sin());
-        let mut hi = self.lo.sin().max(self.hi.sin());
+        let mut lo = Self::widen_down(self.lo.sin().min(self.hi.sin()));
+        let mut hi = Self::widen_up(self.lo.sin().max(self.hi.sin()));
         let pi = std::f64::consts::PI;
         let tau = std::f64::consts::TAU;
-        // Check peaks at pi/2 + 2*k*pi and troughs at -pi/2 + 2*k*pi
-        let k_max_lo = ((self.lo - pi / 2.0) / tau).ceil();
-        if pi / 2.0 + k_max_lo * tau <= self.hi {
-            hi = 1.0;
+        // Conservative check for peaks/troughs inside interval
+        let k_max_lo = ((self.lo - pi / 2.0) / tau).floor();
+        for k in [k_max_lo, k_max_lo + 1.0, k_max_lo + 2.0] {
+            let pk = pi / 2.0 + k * tau;
+            if pk >= self.lo && pk <= self.hi {
+                hi = 1.0;
+            }
         }
-        let k_min_lo = ((self.lo + pi / 2.0) / tau).ceil();
-        if -pi / 2.0 + k_min_lo * tau <= self.hi {
-            lo = -1.0;
+        let k_min_lo = ((self.lo + pi / 2.0) / tau).floor();
+        for k in [k_min_lo, k_min_lo + 1.0, k_min_lo + 2.0] {
+            let tr = -pi / 2.0 + k * tau;
+            if tr >= self.lo && tr <= self.hi {
+                lo = -1.0;
+            }
         }
         Interval { lo: lo.max(-1.0), hi: hi.min(1.0) }
     }
@@ -165,31 +247,42 @@ fn mul_inf(a: f64, b: f64) -> f64 {
     if a == 0.0 || b == 0.0 { 0.0 } else { a * b }
 }
 
-/// Linear inequality: sum(coeffs[var] * var) <= rhs
+/// Linear inequality: `sum(coeffs[var] * var) < rhs` (if `strict`) else `<= rhs`.
 #[derive(Debug, Clone)]
 pub struct LinConstraint {
     pub coeffs: BTreeMap<String, f64>,
     pub rhs: f64,
+    pub strict: bool,
 }
 
 impl LinConstraint {
     pub fn is_trivial_false(&self) -> bool {
-        self.coeffs.is_empty() && self.rhs < -1e-9
+        self.coeffs.is_empty() && (if self.strict { self.rhs <= 0.0 } else { self.rhs < 0.0 })
     }
 
     pub fn is_trivial_true(&self) -> bool {
-        self.coeffs.is_empty() && self.rhs >= -1e-9
+        self.coeffs.is_empty() && (if self.strict { self.rhs > 0.0 } else { self.rhs >= 0.0 })
     }
 }
 
-/// Fourier-Motzkin linear real arithmetic feasibility checker.
-/// Returns `true` if the conjunction of inequalities is UNSAT (contradiction derived!).
+fn all_exact_ints_in_constraint(coeffs: &BTreeMap<String, f64>, c: f64, is_int: &std::collections::HashSet<String>) -> bool {
+    let ok_f = |x: f64| x.is_finite() && x.fract() == 0.0 && x.abs() <= 9007199254740992.0;
+    !coeffs.is_empty()
+        && ok_f(c)
+        && coeffs.iter().all(|(k, v)| is_int.contains(k) && ok_f(*v))
+}
+
+/// Conservative Fourier-Motzkin linear arithmetic feasibility checker with exact strictness.
+/// Returns `true` ONLY if the conjunction of inequalities is provably UNSAT.
 pub fn fm_is_unsat(constraints: &[LinConstraint]) -> bool {
     let mut active: Vec<LinConstraint> = Vec::new();
     for c in constraints {
+        if !c.rhs.is_finite() || c.coeffs.values().any(|v| !v.is_finite()) {
+            continue;
+        }
         let mut clean = c.coeffs.clone();
-        clean.retain(|_, v| v.abs() > 1e-11);
-        let nc = LinConstraint { coeffs: clean, rhs: c.rhs };
+        clean.retain(|_, v| *v != 0.0);
+        let nc = LinConstraint { coeffs: clean, rhs: c.rhs, strict: c.strict };
         if nc.is_trivial_false() {
             return true;
         }
@@ -198,7 +291,6 @@ pub fn fm_is_unsat(constraints: &[LinConstraint]) -> bool {
         }
     }
 
-    // Collect variables ordered by fewest eliminations (minimum product heuristic)
     for _step in 0..24 {
         let mut vars = std::collections::BTreeSet::new();
         for c in &active {
@@ -210,12 +302,11 @@ pub fn fm_is_unsat(constraints: &[LinConstraint]) -> bool {
             return active.iter().any(|c| c.is_trivial_false());
         }
 
-        // Choose variable minimizing |pos| * |neg|
         let mut best_var = None;
         let mut best_cost = usize::MAX;
         for v in &vars {
-            let pos = active.iter().filter(|c| c.coeffs.get(v).map(|x| *x > 1e-11).unwrap_or(false)).count();
-            let neg = active.iter().filter(|c| c.coeffs.get(v).map(|x| *x < -1e-11).unwrap_or(false)).count();
+            let pos = active.iter().filter(|c| c.coeffs.get(v).map(|x| *x > 0.0).unwrap_or(false)).count();
+            let neg = active.iter().filter(|c| c.coeffs.get(v).map(|x| *x < 0.0).unwrap_or(false)).count();
             let cost = pos.saturating_mul(neg);
             if cost < best_cost {
                 best_cost = cost;
@@ -232,16 +323,15 @@ pub fn fm_is_unsat(constraints: &[LinConstraint]) -> bool {
         let mut zero = Vec::new();
         for c in active {
             let a = *c.coeffs.get(&var).unwrap_or(&0.0);
-            if a > 1e-11 {
+            if a > 0.0 {
                 pos.push((a, c));
-            } else if a < -1e-11 {
+            } else if a < 0.0 {
                 neg.push((-a, c));
             } else {
                 zero.push(c);
             }
         }
 
-        // Guard against exponential blow-up
         if pos.len().saturating_mul(neg.len()) + zero.len() > 256 {
             return false;
         }
@@ -249,21 +339,69 @@ pub fn fm_is_unsat(constraints: &[LinConstraint]) -> bool {
         let mut next = zero;
         for (ap, cp) in &pos {
             for (an, cn) in &neg {
-                // cp/ap has +var, cn/an has -var -> sum eliminates var
+                // Only combine without precision loss: check if scaling by an / ap is exact in f64
+                let exact_scale = |a: f64, b: f64| -> bool {
+                    a == 1.0 && b == 1.0
+                        || (Interval::is_exact_small_int(a) && Interval::is_exact_small_int(b))
+                };
+                if !exact_scale(*ap, *an) {
+                    // Skip unsafe approximate elimination to guarantee zero false UNSAT!
+                    continue;
+                }
                 let mut coeffs = BTreeMap::new();
+                let mut overflow = false;
                 for (k, v) in &cp.coeffs {
                     if k != &var {
-                        *coeffs.entry(k.clone()).or_insert(0.0) += *v / *ap;
+                        let t = *v * *an;
+                        if !t.is_finite() || (!Interval::is_exact_small_int(*v) && *an != 1.0) {
+                            overflow = true;
+                            break;
+                        }
+                        let e = coeffs.entry(k.clone()).or_insert(0.0);
+                        let s = *e + t;
+                        if !s.is_finite() || (!Interval::is_exact_small_int(*e) && *e != 0.0) {
+                            overflow = true;
+                            break;
+                        }
+                        *e = s;
                     }
                 }
-                for (k, v) in &cn.coeffs {
-                    if k != &var {
-                        *coeffs.entry(k.clone()).or_insert(0.0) += *v / *an;
+                if !overflow {
+                    for (k, v) in &cn.coeffs {
+                        if k != &var {
+                            let t = *v * *ap;
+                            if !t.is_finite() || (!Interval::is_exact_small_int(*v) && *ap != 1.0) {
+                                overflow = true;
+                                break;
+                            }
+                            let e = coeffs.entry(k.clone()).or_insert(0.0);
+                            let s = *e + t;
+                            if !s.is_finite() || (!Interval::is_exact_small_int(*e) && *e != 0.0) {
+                                overflow = true;
+                                break;
+                            }
+                            *e = s;
+                        }
                     }
                 }
-                coeffs.retain(|_, v| v.abs() > 1e-11);
-                let rhs = cp.rhs / *ap + cn.rhs / *an;
-                let nc = LinConstraint { coeffs, rhs };
+                if overflow {
+                    continue;
+                }
+                coeffs.retain(|_, v| *v != 0.0);
+                let rp = cp.rhs * *an;
+                let rn = cn.rhs * *ap;
+                let mut rhs = rp + rn;
+                if !rhs.is_finite() {
+                    continue;
+                }
+                let exact_rhs = (cp.rhs == 0.0 || (*an == 1.0) || Interval::is_exact_small_int(cp.rhs))
+                    && (cn.rhs == 0.0 || (*ap == 1.0) || Interval::is_exact_small_int(cn.rhs))
+                    && (Interval::is_exact_small_int(rp) && Interval::is_exact_small_int(rn));
+                if !exact_rhs {
+                    // Outward-round RHS so rounding can never fabricate a contradiction.
+                    rhs = Interval::widen_up(Interval::widen_up(rp) + Interval::widen_up(rn));
+                }
+                let nc = LinConstraint { coeffs, rhs, strict: cp.strict || cn.strict };
                 if nc.is_trivial_false() {
                     return true;
                 }
@@ -310,16 +448,22 @@ impl Env {
         if iv.lo.is_finite() {
             let mut c = BTreeMap::new();
             c.insert(name.to_string(), -1.0);
-            self.linear.push(LinConstraint { coeffs: c, rhs: -iv.lo });
+            self.linear.push(LinConstraint { coeffs: c, rhs: -iv.lo, strict: false });
         }
         if iv.hi.is_finite() {
             let mut c = BTreeMap::new();
             c.insert(name.to_string(), 1.0);
-            self.linear.push(LinConstraint { coeffs: c, rhs: iv.hi });
+            self.linear.push(LinConstraint { coeffs: c, rhs: iv.hi, strict: false });
         }
         if !iv.contains_zero() {
             self.non_zero.insert(name.to_string());
         }
+    }
+
+    pub fn havoc(&mut self, name: &str) {
+        self.intervals.remove(name);
+        self.non_zero.remove(name);
+        self.linear.retain(|c| !c.coeffs.contains_key(name));
     }
 
     /// Assume a boolean predicate into the abstract environment (conjunctions split recursively).
@@ -341,25 +485,41 @@ impl Env {
                 }
             }
             ExprKind::Binary { op, lhs, rhs } if matches!(op, BinOp::Le | BinOp::Lt | BinOp::Ge | BinOp::Gt | BinOp::Eq) => {
-                // Tighten single-variable interval bounds
+                // Tighten single-variable interval bounds (exact integer tightening handles fractional constants!)
                 if let (ExprKind::Var(v), Some(n)) = (&lhs.kind, crate::sym::as_num(rhs)) {
-                    let cur = *self.intervals.get(v).unwrap_or(&Interval::ALL);
-                    let is_i = self.is_int.contains(v);
-                    let next = match op {
-                        BinOp::Le => cur.intersect(Interval::new(f64::NEG_INFINITY, n)),
-                        BinOp::Lt => cur.intersect(Interval::new(f64::NEG_INFINITY, if is_i { n - 1.0 } else { n })),
-                        BinOp::Ge => cur.intersect(Interval::new(n, f64::INFINITY)),
-                        BinOp::Gt => cur.intersect(Interval::new(if is_i { n + 1.0 } else { n }, f64::INFINITY)),
-                        BinOp::Eq => cur.intersect(Interval::point(n)),
-                        _ => cur,
-                    };
-                    if !next.is_empty() {
-                        self.intervals.insert(v.clone(), next);
-                        if !next.contains_zero() && !matches!(op, BinOp::Gt | BinOp::Lt) {
-                            self.non_zero.insert(v.clone());
-                        }
-                        if (matches!(op, BinOp::Gt) && n >= 0.0) || (matches!(op, BinOp::Lt) && n <= 0.0) {
-                            self.non_zero.insert(v.clone());
+                    if !matches!(rhs.kind, ExprKind::Int(iv, _) if (iv as i128).unsigned_abs() > (1u128 << 53)) {
+                        let cur = *self.intervals.get(v).unwrap_or(&Interval::ALL);
+                        let is_i = self.is_int.contains(v);
+                        let next = match op {
+                            BinOp::Le => cur.intersect(Interval::new(f64::NEG_INFINITY, if is_i && n.is_finite() { n.floor() } else { n })),
+                            BinOp::Lt => {
+                                let ub = if is_i && n.is_finite() {
+                                    if n.fract() == 0.0 { n - 1.0 } else { n.floor() }
+                                } else {
+                                    n
+                                };
+                                cur.intersect(Interval::new(f64::NEG_INFINITY, ub))
+                            }
+                            BinOp::Ge => cur.intersect(Interval::new(if is_i && n.is_finite() { n.ceil() } else { n }, f64::INFINITY)),
+                            BinOp::Gt => {
+                                let lb = if is_i && n.is_finite() {
+                                    if n.fract() == 0.0 { n + 1.0 } else { n.ceil() }
+                                } else {
+                                    n
+                                };
+                                cur.intersect(Interval::new(lb, f64::INFINITY))
+                            }
+                            BinOp::Eq => cur.intersect(Interval::point(n)),
+                            _ => cur,
+                        };
+                        if !next.is_empty() {
+                            self.intervals.insert(v.clone(), next);
+                            if !next.contains_zero() && !matches!(op, BinOp::Gt | BinOp::Lt) {
+                                self.non_zero.insert(v.clone());
+                            }
+                            if (matches!(op, BinOp::Gt) && n >= 0.0) || (matches!(op, BinOp::Lt) && n <= 0.0) {
+                                self.non_zero.insert(v.clone());
+                            }
                         }
                     }
                 } else if let (Some(n), ExprKind::Var(v)) = (crate::sym::as_num(lhs), &rhs.kind) {
@@ -381,32 +541,36 @@ impl Env {
                     return;
                 }
 
-                // Add linear constraint for Fourier-Motzkin
+                // Add exact-strictness linear constraint for Fourier-Motzkin (no 1e-6 epsilon!)
                 if let (Some(pl), Some(pr)) = (to_poly(lhs), to_poly(rhs)) {
                     let diff = pl.sub(&pr); // lhs - rhs
                     if let Some((coeffs, c)) = diff.as_linear() {
-                        let strict_eps = 1e-6;
+                        let exact_int_c = all_exact_ints_in_constraint(&coeffs, c, &self.is_int);
                         match op {
-                            BinOp::Le => self.linear.push(LinConstraint { coeffs, rhs: -c }),
+                            BinOp::Le => self.linear.push(LinConstraint { coeffs, rhs: -c, strict: false }),
                             BinOp::Lt => {
-                                let all_int = coeffs.keys().all(|k| self.is_int.contains(k));
-                                let eps = if all_int { 1.0 } else { strict_eps };
-                                self.linear.push(LinConstraint { coeffs, rhs: -c - eps });
+                                if exact_int_c {
+                                    self.linear.push(LinConstraint { coeffs, rhs: -c - 1.0, strict: false });
+                                } else {
+                                    self.linear.push(LinConstraint { coeffs, rhs: -c, strict: true });
+                                }
                             }
                             BinOp::Ge => {
                                 let neg: BTreeMap<String, f64> = coeffs.into_iter().map(|(k, v)| (k, -v)).collect();
-                                self.linear.push(LinConstraint { coeffs: neg, rhs: c });
+                                self.linear.push(LinConstraint { coeffs: neg, rhs: c, strict: false });
                             }
                             BinOp::Gt => {
-                                let all_int = coeffs.keys().all(|k| self.is_int.contains(k));
-                                let eps = if all_int { 1.0 } else { strict_eps };
                                 let neg: BTreeMap<String, f64> = coeffs.into_iter().map(|(k, v)| (k, -v)).collect();
-                                self.linear.push(LinConstraint { coeffs: neg, rhs: c - eps });
+                                if exact_int_c {
+                                    self.linear.push(LinConstraint { coeffs: neg, rhs: c - 1.0, strict: false });
+                                } else {
+                                    self.linear.push(LinConstraint { coeffs: neg, rhs: c, strict: true });
+                                }
                             }
                             BinOp::Eq => {
                                 let neg: BTreeMap<String, f64> = coeffs.iter().map(|(k, v)| (k.clone(), -*v)).collect();
-                                self.linear.push(LinConstraint { coeffs, rhs: -c });
-                                self.linear.push(LinConstraint { coeffs: neg, rhs: c });
+                                self.linear.push(LinConstraint { coeffs, rhs: -c, strict: false });
+                                self.linear.push(LinConstraint { coeffs: neg, rhs: c, strict: false });
                             }
                             _ => {}
                         }
@@ -418,16 +582,34 @@ impl Env {
     }
 }
 
-/// Evaluate sound interval enclosure of `expr` under `env`.
+/// Evaluate sound outward-rounded interval enclosure of `expr` under `env`.
 pub fn eval_interval(expr: &Expr, env: &Env) -> Interval {
+    eval_interval_d(expr, env, 0)
+}
+
+fn eval_interval_d(expr: &Expr, env: &Env, depth: usize) -> Interval {
+    if depth > crate::sym::MAX_EXPR_DEPTH {
+        return Interval::ALL;
+    }
     match &expr.kind {
         ExprKind::Int(v, u) => {
             let s = u.map(|(_, k)| k).unwrap_or(1.0);
-            Interval::point((*v as f64) * s)
+            let exact_i = (*v as i128).unsigned_abs() <= (1u128 << 53);
+            let p = (*v as f64) * s;
+            if exact_i && (s == 1.0 || Interval::is_exact_small_int(s)) && p.is_finite() {
+                Interval::point(p)
+            } else {
+                Interval::new(Interval::widen_down(p), Interval::widen_up(p))
+            }
         }
         ExprKind::Float(v, u) => {
             let s = u.map(|(_, k)| k).unwrap_or(1.0);
-            Interval::point(*v * s)
+            let p = *v * s;
+            if s == 1.0 || Interval::is_exact_small_int(s) {
+                Interval::point(p)
+            } else {
+                Interval::new(Interval::widen_down(p), Interval::widen_up(p))
+            }
         }
         ExprKind::Var(n) => {
             if let Some(iv) = env.intervals.get(n) { *iv }
@@ -436,15 +618,15 @@ pub fn eval_interval(expr: &Expr, env: &Env) -> Interval {
             else if n == "e" { Interval::point(std::f64::consts::E) }
             else { Interval::ALL }
         }
-        ExprKind::Unary { op: UnOp::Neg, expr } => eval_interval(expr, env).neg(),
+        ExprKind::Unary { op: UnOp::Neg, expr } => eval_interval_d(expr, env, depth + 1).neg(),
         ExprKind::Binary { op, lhs, rhs } => {
             if *op == BinOp::Mul {
                 if let Some(iv) = eval_mul_chain_interval(expr, env) {
                     return iv;
                 }
             }
-            let a = eval_interval(lhs, env);
-            let b = eval_interval(rhs, env);
+            let a = eval_interval_d(lhs, env, depth + 1);
+            let b = eval_interval_d(rhs, env, depth + 1);
             match op {
                 BinOp::Add => a.add(b),
                 BinOp::Sub => a.sub(b),
@@ -474,7 +656,7 @@ pub fn eval_interval(expr: &Expr, env: &Env) -> Interval {
             }
         }
         ExprKind::NamedCall { name, args } => {
-            let vals: Vec<Interval> = args.iter().map(|a| eval_interval(&a.value, env)).collect();
+            let vals: Vec<Interval> = args.iter().map(|a| eval_interval_d(&a.value, env, depth + 1)).collect();
             match (name.as_str(), vals.as_slice()) {
                 ("abs", [x]) => x.abs(),
                 ("sqrt", [x]) => x.sqrt().unwrap_or(Interval::ALL),
@@ -610,12 +792,12 @@ fn eval_bool_concrete(expr: &Expr, env: &HashMap<String, f64>) -> Option<bool> {
             BinOp::And => Some(eval_bool_concrete(lhs, env)? && eval_bool_concrete(rhs, env)?),
             BinOp::Or => Some(eval_bool_concrete(lhs, env)? || eval_bool_concrete(rhs, env)?),
             BinOp::Implies => Some(!eval_bool_concrete(lhs, env)? || eval_bool_concrete(rhs, env)?),
-            BinOp::Eq => Some((eval_concrete(lhs, env)? - eval_concrete(rhs, env)?).abs() <= 1e-8),
-            BinOp::Ne => Some((eval_concrete(lhs, env)? - eval_concrete(rhs, env)?).abs() > 1e-8),
-            BinOp::Lt => Some(eval_concrete(lhs, env)? < eval_concrete(rhs, env)? - 1e-12),
-            BinOp::Le => Some(eval_concrete(lhs, env)? <= eval_concrete(rhs, env)? + 1e-9),
-            BinOp::Gt => Some(eval_concrete(lhs, env)? > eval_concrete(rhs, env)? + 1e-12),
-            BinOp::Ge => Some(eval_concrete(lhs, env)? >= eval_concrete(rhs, env)? - 1e-9),
+            BinOp::Eq => Some(eval_concrete(lhs, env)? == eval_concrete(rhs, env)?),
+            BinOp::Ne => Some(eval_concrete(lhs, env)? != eval_concrete(rhs, env)?),
+            BinOp::Lt => Some(eval_concrete(lhs, env)? < eval_concrete(rhs, env)?),
+            BinOp::Le => Some(eval_concrete(lhs, env)? <= eval_concrete(rhs, env)?),
+            BinOp::Gt => Some(eval_concrete(lhs, env)? > eval_concrete(rhs, env)?),
+            BinOp::Ge => Some(eval_concrete(lhs, env)? >= eval_concrete(rhs, env)?),
             _ => None,
         },
         _ => None,
@@ -837,7 +1019,7 @@ pub fn prove_expr(goal: &Expr, env: &Env, label: &str) -> ProofRecord {
                     BinOp::Le => iv.hi <= 0.0,
                     BinOp::Gt => iv.lo > 0.0,
                     BinOp::Ge => iv.lo >= 0.0,
-                    BinOp::Eq => iv.lo >= -1e-9 && iv.hi <= 1e-9,
+                    BinOp::Eq => iv.lo == 0.0 && iv.hi == 0.0 && iv.is_bounded(),
                     BinOp::Ne => !iv.contains_zero(),
                     _ => false,
                 };
@@ -847,7 +1029,7 @@ pub fn prove_expr(goal: &Expr, env: &Env, label: &str) -> ProofRecord {
                         status: ProofStatus::Proved,
                         method: "Interval",
                         span: goal.span,
-                        detail: format!("interval enclosure of (lhs - rhs) is [{:.4}, {:.4}]", iv.lo, iv.hi),
+                        detail: format!("interval enclosure of (lhs - rhs) is [{:.6}, {:.6}]", iv.lo, iv.hi),
                     };
                 }
                 let refuted = match op {
@@ -856,7 +1038,7 @@ pub fn prove_expr(goal: &Expr, env: &Env, label: &str) -> ProofRecord {
                     BinOp::Gt => iv.hi <= 0.0,
                     BinOp::Ge => iv.hi < 0.0,
                     BinOp::Eq => !iv.contains_zero(),
-                    BinOp::Ne => iv.lo == 0.0 && iv.hi == 0.0,
+                    BinOp::Ne => iv.lo == 0.0 && iv.hi == 0.0 && iv.is_bounded(),
                     _ => false,
                 };
                 if refuted {
@@ -865,58 +1047,73 @@ pub fn prove_expr(goal: &Expr, env: &Env, label: &str) -> ProofRecord {
                         status: ProofStatus::Refuted,
                         method: "Interval",
                         span: goal.span,
-                        detail: format!("interval enclosure [{:.4}, {:.4}] violates relation {}", iv.lo, iv.hi, op.as_str()),
+                        detail: format!("interval enclosure [{:.6}, {:.6}] violates relation {}", iv.lo, iv.hi, op.as_str()),
                     };
                 }
             }
 
-            // 5. Fourier-Motzkin Linear Real/Integer Arithmetic Decision Procedure
+            // 5. Fourier-Motzkin Linear Real/Integer Arithmetic Decision Procedure (exact strictness, zero fake epsilons!)
             if let (Some(pl), Some(pr)) = (to_poly(lhs), to_poly(rhs)) {
                 if let Some((coeffs, c)) = pl.sub(&pr).as_linear() {
-                    let all_int = coeffs.keys().all(|k| env.is_int.contains(k));
-                    let eps = if all_int { 1.0 } else { 1e-6 };
+                    let exact_int_c = all_exact_ints_in_constraint(&coeffs, c, &env.is_int);
                     let mut negated_sets: Vec<Vec<LinConstraint>> = Vec::new();
                     match op {
                         BinOp::Le => {
-                            // Negation: lhs - rhs > 0 => -(lhs - rhs) <= -eps
+                            // Negation: lhs - rhs > 0 => -(lhs - rhs) < 0 (or <= -1 if all exact ints)
                             let neg: BTreeMap<String, f64> = coeffs.into_iter().map(|(k, v)| (k, -v)).collect();
                             let mut cs = env.linear.clone();
-                            cs.push(LinConstraint { coeffs: neg, rhs: c - eps });
+                            if exact_int_c {
+                                cs.push(LinConstraint { coeffs: neg, rhs: c - 1.0, strict: false });
+                            } else {
+                                cs.push(LinConstraint { coeffs: neg, rhs: c, strict: true });
+                            }
                             negated_sets.push(cs);
                         }
                         BinOp::Lt => {
                             // Negation: lhs - rhs >= 0 => -(lhs - rhs) <= 0
                             let neg: BTreeMap<String, f64> = coeffs.into_iter().map(|(k, v)| (k, -v)).collect();
                             let mut cs = env.linear.clone();
-                            cs.push(LinConstraint { coeffs: neg, rhs: c });
+                            cs.push(LinConstraint { coeffs: neg, rhs: c, strict: false });
                             negated_sets.push(cs);
                         }
                         BinOp::Ge => {
-                            // Negation: lhs - rhs < 0 => (lhs - rhs) <= -eps
+                            // Negation: lhs - rhs < 0 (or <= -1 if all exact ints)
                             let mut cs = env.linear.clone();
-                            cs.push(LinConstraint { coeffs, rhs: -c - eps });
+                            if exact_int_c {
+                                cs.push(LinConstraint { coeffs, rhs: -c - 1.0, strict: false });
+                            } else {
+                                cs.push(LinConstraint { coeffs, rhs: -c, strict: true });
+                            }
                             negated_sets.push(cs);
                         }
                         BinOp::Gt => {
                             // Negation: lhs - rhs <= 0
                             let mut cs = env.linear.clone();
-                            cs.push(LinConstraint { coeffs, rhs: -c });
+                            cs.push(LinConstraint { coeffs, rhs: -c, strict: false });
                             negated_sets.push(cs);
                         }
                         BinOp::Eq => {
                             let mut cs1 = env.linear.clone();
-                            cs1.push(LinConstraint { coeffs: coeffs.clone(), rhs: -c - eps });
+                            if exact_int_c {
+                                cs1.push(LinConstraint { coeffs: coeffs.clone(), rhs: -c - 1.0, strict: false });
+                            } else {
+                                cs1.push(LinConstraint { coeffs: coeffs.clone(), rhs: -c, strict: true });
+                            }
                             negated_sets.push(cs1);
                             let neg: BTreeMap<String, f64> = coeffs.into_iter().map(|(k, v)| (k, -v)).collect();
                             let mut cs2 = env.linear.clone();
-                            cs2.push(LinConstraint { coeffs: neg, rhs: c - eps });
+                            if exact_int_c {
+                                cs2.push(LinConstraint { coeffs: neg, rhs: c - 1.0, strict: false });
+                            } else {
+                                cs2.push(LinConstraint { coeffs: neg, rhs: c, strict: true });
+                            }
                             negated_sets.push(cs2);
                         }
                         BinOp::Ne => {
                             let mut cs = env.linear.clone();
                             let neg: BTreeMap<String, f64> = coeffs.iter().map(|(k, v)| (k.clone(), -*v)).collect();
-                            cs.push(LinConstraint { coeffs, rhs: -c });
-                            cs.push(LinConstraint { coeffs: neg, rhs: c });
+                            cs.push(LinConstraint { coeffs, rhs: -c, strict: false });
+                            cs.push(LinConstraint { coeffs: neg, rhs: c, strict: false });
                             negated_sets.push(cs);
                         }
                         _ => {}
@@ -1040,13 +1237,12 @@ fn bnb_verify(
         let diff = Expr::new(ExprKind::Binary { op: BinOp::Sub, lhs: lhs.clone(), rhs: rhs.clone() }, goal.span);
         let iv = eval_interval(&diff, &sub);
         if !iv.is_empty() {
-            let tol = if depth >= 6 { 1e-6 } else { 0.0 };
             let ok = match op {
                 BinOp::Lt => iv.hi < 0.0,
-                BinOp::Le => iv.hi <= tol,
+                BinOp::Le => iv.hi <= 0.0,
                 BinOp::Gt => iv.lo > 0.0,
-                BinOp::Ge => iv.lo >= -tol,
-                BinOp::Eq => iv.lo >= -1e-6 && iv.hi <= 1e-6,
+                BinOp::Ge => iv.lo >= 0.0,
+                BinOp::Eq => iv.lo == 0.0 && iv.hi == 0.0,
                 BinOp::Ne => !iv.contains_zero(),
                 _ => false,
             };

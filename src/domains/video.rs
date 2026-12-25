@@ -557,9 +557,16 @@ pub fn build_video_editor_html(spec: &VideoSpec, report: &VerificationReport) ->
     let mut clips_json = String::from("[");
     for (i, c) in spec.clips.iter().enumerate() {
         if i > 0 { clips_json.push(','); }
+        let bg1 = crate::domains::sanitize_css_color(&c.bg1_hex, "#0b1026");
+        let bg2 = crate::domains::sanitize_css_color(&c.bg2_hex, "#1e3a8a");
+        let col = crate::domains::sanitize_css_color(&c.color_hex, "#38bdf8");
         clips_json.push_str(&format!(
-            "{{label:\"{}\",start:{},end:{},bg1:\"{}\",bg2:\"{}\",shape:\"{}\",color:\"{}\",text:\"{}\",trans:\"{}\",tdur:{},speed:{}}}",
-            c.label, c.start, c.end, c.bg1_hex, c.bg2_hex, c.shape, c.color_hex, c.text, c.transition, c.trans_dur, c.speed
+            "{{label:{},start:{},end:{},bg1:{},bg2:{},shape:{},color:{},text:{},trans:{},tdur:{},speed:{}}}",
+            crate::domains::js_str(&c.label), c.start, c.end,
+            crate::domains::js_str(&bg1), crate::domains::js_str(&bg2),
+            crate::domains::js_str(&c.shape), crate::domains::js_str(&col),
+            crate::domains::js_str(&c.text), crate::domains::js_str(&c.transition),
+            c.trans_dur, c.speed
         ));
     }
     clips_json.push(']');
@@ -568,8 +575,8 @@ pub fn build_video_editor_html(spec: &VideoSpec, report: &VerificationReport) ->
     for (i, t) in spec.tones.iter().enumerate() {
         if i > 0 { tones_json.push(','); }
         tones_json.push_str(&format!(
-            "{{freq:{},start:{},dur:{},wave:\"{}\",gain:{}}}",
-            t.freq, t.start, t.dur, t.wave, t.gain
+            "{{freq:{},start:{},dur:{},wave:{},gain:{}}}",
+            t.freq, t.start, t.dur, crate::domains::js_str(&t.wave), t.gain
         ));
     }
     tones_json.push(']');

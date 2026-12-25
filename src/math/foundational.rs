@@ -66,9 +66,9 @@ pub fn mod_mul(a: u64, b: u64, m: u64) -> u64 {
     ((a as u128 * b as u128) % m as u128) as u64
 }
 
-/// Binary exponentiation: base^exp mod m.
+/// Binary exponentiation: base^exp mod m. Returns 0 for m <= 1 (callers must reject m == 0).
 pub fn mod_pow(mut base: u64, mut exp: u64, m: u64) -> u64 {
-    if m == 1 {
+    if m <= 1 {
         return 0;
     }
     let mut result = 1u64;
@@ -241,29 +241,19 @@ pub fn crt(congruences: &[(i128, i128)]) -> MathResult<(i128, i128)> {
     Ok((x, m))
 }
 
-/// Fast-doubling exact Fibonacci for n <= 185 (u128).
+/// Exact Fibonacci for n <= 186 (largest Fibonacci fitting in u128).
 pub fn fib_u128(n: u32) -> MathResult<u128> {
-    fn fd(k: u32) -> MathResult<(u128, u128)> {
-        if k == 0 {
-            return Ok((0, 1));
-        }
-        let (a, b) = fd(k >> 1)?;
-        let two_b_minus_a = b
-            .checked_mul(2)
-            .and_then(|v| v.checked_sub(a))
-            .ok_or_else(|| MathError::new("fib overflow"))?;
-        let c = a.checked_mul(two_b_minus_a).ok_or_else(|| MathError::new("fib overflow"))?;
-        let d = a
-            .checked_mul(a)
-            .and_then(|a2| b.checked_mul(b).and_then(|b2| a2.checked_add(b2)))
-            .ok_or_else(|| MathError::new("fib overflow"))?;
-        if k & 1 == 0 {
-            Ok((c, d))
-        } else {
-            Ok((d, c.checked_add(d).ok_or_else(|| MathError::new("fib overflow"))?))
-        }
+    if n == 0 {
+        return Ok(0);
     }
-    Ok(fd(n)?.0)
+    let mut a = 0u128;
+    let mut b = 1u128;
+    for _ in 1..n {
+        let c = a.checked_add(b).ok_or_else(|| MathError::new("fib overflow"))?;
+        a = b;
+        b = c;
+    }
+    Ok(b)
 }
 
 /// Exact normalized Rational number num/den (den > 0, gcd(|num|, den) == 1).

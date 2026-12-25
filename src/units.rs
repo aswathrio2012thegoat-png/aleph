@@ -114,7 +114,12 @@ impl Unit {
 
     /// Parse compound unit notation like "m/s", "m/s^2", "kg*m/s^2".
     pub fn parse_expr(text: &str) -> Option<Unit> {
+        Self::parse_expr_with_scale(text).map(|(u, _)| u)
+    }
+
+    pub fn parse_expr_with_scale(text: &str) -> Option<(Unit, f64)> {
         let mut acc = Unit::NONE;
+        let mut scale = 1.0f64;
         let mut div_mode = false;
         let mut i = 0;
         let bytes = text.as_bytes();
@@ -137,7 +142,7 @@ impl Unit {
             if name.is_empty() {
                 return None;
             }
-            let (base, _) = Self::from_suffix(name)?;
+            let (base, s) = Self::from_suffix(name)?;
             let mut exp: i8 = 1;
             if i < bytes.len() && bytes[i] == b'^' {
                 i += 1;
@@ -155,9 +160,11 @@ impl Unit {
                 exp = if neg { -val } else { val };
             }
             let term = base.pow(exp)?;
+            let factor = s.powi(exp as i32);
             acc = if div_mode { acc.div(term)? } else { acc.mul(term)? };
+            scale = if div_mode { scale / factor } else { scale * factor };
         }
-        Some(acc)
+        Some((acc, scale))
     }
 
     pub fn format_short(&self) -> String {

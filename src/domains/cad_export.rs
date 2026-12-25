@@ -139,7 +139,7 @@ pub fn export_step_faceted(mesh: &MeshData) -> String {
     let mut s = String::with_capacity(mesh.triangles.len() * 180 + 1024);
     let _ = write!(
         s,
-        "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('Aleph Sculta-Pipe Faceted B-Rep Solid'),'2;1');\nFILE_NAME('{}.step','2026-12-24T00:00:00',('Aleph'),('Aleph CAD'),'aleph-0.2','aleph-0.2','');\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\nENDSEC;\nDATA;\n",
+        "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('Aleph Sculta-Pipe Faceted B-Rep Solid'),'2;1');\nFILE_NAME('{}.step','2026-12-25T00:00:00',('Aleph'),('Aleph CAD'),'aleph-0.6','aleph-0.6','');\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\nENDSEC;\nDATA;\n",
         mesh.name.replace('\'', "")
     );
     // Reserve IDs 1..=10 for context, units (millimeter), and product metadata

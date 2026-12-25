@@ -376,11 +376,12 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, Diagnostic> {
             '<' => TokenKind::Lt,
             '>' => TokenKind::Gt,
             '!' => TokenKind::Bang,
-            other => {
+            _ => {
+                let bad = src[i..].chars().next().unwrap_or(ch);
                 return Err(Diagnostic::error(
                     "E005",
-                    Span::new(start_line, start_col, start, i + 1),
-                    format!("unexpected character '{}'", other),
+                    Span::new(start_line, start_col, start, i + bad.len_utf8()),
+                    format!("unexpected character '{}'", bad),
                 ));
             }
         };

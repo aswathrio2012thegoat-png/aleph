@@ -80,8 +80,9 @@ pub fn distill_program(prog: &Program, orig_src: &str) -> DistillReport {
                 let mut env = Env::default();
                 for p in &f.params {
                     if let Some(Refine::Range(lo_e, hi_e)) = &p.ty.refine {
-                        let lo = as_num(lo_e).unwrap_or(f64::NEG_INFINITY);
-                        let hi = as_num(hi_e).unwrap_or(f64::INFINITY);
+                        let scale = p.ty.unit_scale.unwrap_or(1.0);
+                        let lo = as_num(lo_e).map(|v| v * scale).unwrap_or(f64::NEG_INFINITY);
+                        let hi = as_num(hi_e).map(|v| v * scale).unwrap_or(f64::INFINITY);
                         env.bind_interval(&p.name, Interval::new(lo, hi), matches!(p.ty.kind, TypeKind::Int));
                     }
                     if let Some(Refine::Pred(vn, pred)) = &p.ty.refine {
@@ -110,7 +111,10 @@ pub fn distill_program(prog: &Program, orig_src: &str) -> DistillReport {
                             }
                             if let Some(t) = ty {
                                 if let Some(Refine::Range(lo, hi)) = &t.refine {
-                                    env.bind_interval(name, Interval::new(as_num(lo).unwrap_or(f64::NEG_INFINITY), as_num(hi).unwrap_or(f64::INFINITY)), matches!(t.kind, TypeKind::Int));
+                                    let scale = t.unit_scale.unwrap_or(1.0);
+                                    let lo_v = as_num(lo).map(|v| v * scale).unwrap_or(f64::NEG_INFINITY);
+                                    let hi_v = as_num(hi).map(|v| v * scale).unwrap_or(f64::INFINITY);
+                                    env.bind_interval(name, Interval::new(lo_v, hi_v), matches!(t.kind, TypeKind::Int));
                                 }
                             }
                             new_entries.push(DomainEntry::State { name: name.clone(), ty: ty.clone(), init: si, span: *span });
@@ -311,6 +315,7 @@ fn distill_block(
                     });
                 }
                 let sv = fold_with_prover(&sv, env, findings, name);
+                env.havoc(name);
                 stmts.push(Stmt::Assign {
                     name: name.clone(),
                     index: index.clone(),
@@ -396,6 +401,12 @@ fn distill_block(
                     findings.push(PruneFinding { kind: Necessity::NoOp, span: *span, subject: format!("expr in {}", owner), reason: why });
                 }
                 let se = fold_with_prover(&se, env, findings, owner);
+                // Havoc any variable mutated inside nested if/block expressions
+                let mut mutated = HashSet::new();
+                collect_expr_mutated(&se, &mut mutated);
+                for mv in &mutated {
+                    env.havoc(mv);
+                }
                 // Drop pure no-op expression statements
                 if !is_pure_expr(&se) {
                     stmts.push(Stmt::Expr { expr: se, span: *span });
@@ -423,8 +434,17 @@ fn distill_block(
                         continue;
                     }
                 }
+                let mut mutated = HashSet::new();
+                collect_block_mutated(body, &mut mutated);
                 let mut lenv = env.clone();
+                lenv.havoc(var);
+                for mv in &mutated {
+                    lenv.havoc(mv);
+                }
                 let nb = distill_block(body, &mut lenv, findings, owner);
+                for mv in &mutated {
+                    env.havoc(mv);
+                }
                 stmts.push(Stmt::For { var: var.clone(), start: ss, end: se, inclusive: *inclusive, inv: inv.clone(), body: nb, span: *span });
             }
             Stmt::While { cond, inv, body, span } => {
@@ -438,8 +458,16 @@ fn distill_block(
                     });
                     continue;
                 }
+                let mut mutated = HashSet::new();
+                collect_block_mutated(body, &mut mutated);
                 let mut lenv = env.clone();
+                for mv in &mutated {
+                    lenv.havoc(mv);
+                }
                 let nb = distill_block(body, &mut lenv, findings, owner);
+                for mv in &mutated {
+                    env.havoc(mv);
+                }
                 stmts.push(Stmt::While { cond: sc, inv: inv.clone(), body: nb, span: *span });
             }
         }
@@ -468,11 +496,17 @@ fn distill_block(
         }
     }
 
-    // Backward liveness pass within the block:
-    // - eliminates dead `let` bindings never read
-    // - eliminates overwritten `mut` assignments before any read
-    // - detects duplicate pure `let` bindings and reuses the earlier name
-    // Copy propagation for trivial immutable bindings (`let a = x`, `let k = 1`) + pure CSE dedup
+    // Collect all variables mutated anywhere in this block (including inside loops/if/blocks)
+    let mut all_assigned: HashSet<String> = HashSet::new();
+    for s in &stmts {
+        collect_stmt_mutated(s, &mut all_assigned);
+    }
+    if let Some(t) = &new_tail {
+        collect_expr_mutated(t, &mut all_assigned);
+    }
+
+    // Copy propagation for trivial immutable bindings (`let a = x`, `let k = 1`) + pure CSE dedup.
+    // Never propagate an alias or CSE entry that references any variable mutated later in the block.
     let mut dedup_map: Vec<(String, Expr)> = Vec::new();
     let mut replacements: HashMap<String, Expr> = HashMap::new();
     let mut forward_stmts = Vec::new();
@@ -484,8 +518,14 @@ fn distill_block(
                 }
                 let (si, _) = simplify_expr(&l.init);
                 l.init = si;
-                // Copy-propagate constants and simple variable aliases immediately
-                if matches!(l.init.kind, ExprKind::Int(_, None) | ExprKind::Float(_, None) | ExprKind::Bool(_) | ExprKind::Var(_)) {
+                let mut init_vars = std::collections::BTreeSet::new();
+                collect_vars(&l.init, &mut init_vars);
+                let refs_mutated = init_vars.iter().any(|v| all_assigned.contains(v));
+                // Copy-propagate constants and immutable variable aliases only
+                if !refs_mutated
+                    && !all_assigned.contains(&l.name)
+                    && matches!(l.init.kind, ExprKind::Int(_, None) | ExprKind::Float(_, None) | ExprKind::Bool(_) | ExprKind::Var(_))
+                {
                     findings.push(PruneFinding {
                         kind: Necessity::Trivial,
                         span: l.span,
@@ -495,22 +535,45 @@ fn distill_block(
                     replacements.insert(l.name.clone(), l.init.clone());
                     continue;
                 }
-                if let Some((prev_name, _)) = dedup_map.iter().find(|(_, prev_e)| expr_eq(prev_e, &l.init)) {
-                    findings.push(PruneFinding {
-                        kind: Necessity::Duplicate,
-                        span: l.span,
-                        subject: format!("let {} = {}", l.name, format_expr_str(&l.init)),
-                        reason: format!("identical pure computation already bound to '{}'", prev_name),
-                    });
-                    replacements.insert(l.name.clone(), Expr::new(ExprKind::Var(prev_name.clone()), l.span));
-                    continue;
+                if !refs_mutated {
+                    if let Some((prev_name, _)) = dedup_map.iter().find(|(_, prev_e)| expr_eq(prev_e, &l.init)) {
+                        findings.push(PruneFinding {
+                            kind: Necessity::Duplicate,
+                            span: l.span,
+                            subject: format!("let {} = {}", l.name, format_expr_str(&l.init)),
+                            reason: format!("identical pure computation already bound to '{}'", prev_name),
+                        });
+                        replacements.insert(l.name.clone(), Expr::new(ExprKind::Var(prev_name.clone()), l.span));
+                        continue;
+                    }
+                    dedup_map.push((l.name.clone(), l.init.clone()));
                 }
-                dedup_map.push((l.name.clone(), l.init.clone()));
                 forward_stmts.push(Stmt::Let(l));
             }
             mut other => {
+                // Capture mutations before substituting into the RHS/body
+                let mut step_mut = HashSet::new();
+                collect_stmt_mutated(&other, &mut step_mut);
                 for (old, new_e) in &replacements {
                     other = subst_stmt_expr(other, old, new_e);
+                }
+                if !step_mut.is_empty() {
+                    replacements.retain(|k, rhs| {
+                        if step_mut.contains(k) {
+                            return false;
+                        }
+                        let mut vs = std::collections::BTreeSet::new();
+                        collect_vars(rhs, &mut vs);
+                        !vs.iter().any(|v| step_mut.contains(v))
+                    });
+                    dedup_map.retain(|(k, rhs)| {
+                        if step_mut.contains(k) {
+                            return false;
+                        }
+                        let mut vs = std::collections::BTreeSet::new();
+                        collect_vars(rhs, &mut vs);
+                        !vs.iter().any(|v| step_mut.contains(v))
+                    });
                 }
                 forward_stmts.push(other);
             }
@@ -528,29 +591,28 @@ fn distill_block(
     if let Some(Expr { kind: ExprKind::Var(ref tv), .. }) = new_tail.as_deref() {
         if let Some(Stmt::Let(l)) = forward_stmts.last() {
             if !l.is_out && !l.mutable && &l.name == tv && is_pure_expr(&l.init) {
-                let l = match forward_stmts.pop().unwrap() {
-                    Stmt::Let(x) => x,
-                    _ => unreachable!(),
-                };
-                findings.push(PruneFinding {
-                    kind: Necessity::Trivial,
-                    span: l.span,
-                    subject: format!("let {}", l.name),
-                    reason: "single-use forwarder immediately returned".into(),
-                });
-                new_tail = Some(Box::new(l.init));
+                if let Some(Stmt::Let(l)) = forward_stmts.pop() {
+                    findings.push(PruneFinding {
+                        kind: Necessity::Trivial,
+                        span: l.span,
+                        subject: format!("let {}", l.name),
+                        reason: "single-use forwarder immediately returned".into(),
+                    });
+                    new_tail = Some(Box::new(l.init));
+                }
             }
         }
     }
 
-    // Collect names assigned later in the block so we never drop a declaration that a subsequent assign targets!
-    let assigned_names: HashSet<String> = forward_stmts
-        .iter()
-        .filter_map(|s| match s {
-            Stmt::Assign { name, .. } => Some(name.clone()),
-            _ => None,
-        })
-        .collect();
+    // Collect names assigned later in the block (recursively) so we never drop a declaration
+    // targeted by a subsequent assignment!
+    let mut assigned_names: HashSet<String> = HashSet::new();
+    for s in &forward_stmts {
+        collect_stmt_mutated(s, &mut assigned_names);
+    }
+    if let Some(t) = &new_tail {
+        collect_expr_mutated(t, &mut assigned_names);
+    }
 
     // Backward dead-store & dead-let elimination
     let mut live_vars: HashSet<String> = HashSet::new();
@@ -621,6 +683,80 @@ fn distill_block(
     Block { stmts: kept_rev, tail: new_tail, span: block.span }
 }
 
+fn collect_block_mutated(b: &Block, out: &mut HashSet<String>) {
+    for s in &b.stmts {
+        collect_stmt_mutated(s, out);
+    }
+    if let Some(t) = &b.tail {
+        collect_expr_mutated(t, out);
+    }
+}
+
+fn collect_stmt_mutated(s: &Stmt, out: &mut HashSet<String>) {
+    match s {
+        Stmt::Assign { name, index, value, .. } => {
+            out.insert(name.clone());
+            if let Some(i) = index {
+                collect_expr_mutated(i, out);
+            }
+            collect_expr_mutated(value, out);
+        }
+        Stmt::Let(l) => collect_expr_mutated(&l.init, out),
+        Stmt::Assert { cond, .. } => collect_expr_mutated(cond, out),
+        Stmt::Return { value, .. } => {
+            if let Some(v) = value {
+                collect_expr_mutated(v, out);
+            }
+        }
+        Stmt::Out { value, .. } => collect_expr_mutated(value, out),
+        Stmt::Expr { expr, .. } => collect_expr_mutated(expr, out),
+        Stmt::For { start, end, body, .. } => {
+            collect_expr_mutated(start, out);
+            collect_expr_mutated(end, out);
+            collect_block_mutated(body, out);
+        }
+        Stmt::While { cond, body, .. } => {
+            collect_expr_mutated(cond, out);
+            collect_block_mutated(body, out);
+        }
+    }
+}
+
+fn collect_expr_mutated(e: &Expr, out: &mut HashSet<String>) {
+    match &e.kind {
+        ExprKind::Unary { expr, .. } => collect_expr_mutated(expr, out),
+        ExprKind::Binary { lhs, rhs, .. }
+        | ExprKind::Range(lhs, rhs)
+        | ExprKind::RangeInclusive(lhs, rhs) => {
+            collect_expr_mutated(lhs, out);
+            collect_expr_mutated(rhs, out);
+        }
+        ExprKind::Index { target, index } => {
+            collect_expr_mutated(target, out);
+            collect_expr_mutated(index, out);
+        }
+        ExprKind::List(es) => {
+            for x in es {
+                collect_expr_mutated(x, out);
+            }
+        }
+        ExprKind::NamedCall { args, .. } => {
+            for a in args {
+                collect_expr_mutated(&a.value, out);
+            }
+        }
+        ExprKind::If { cond, then_br, else_br } => {
+            collect_expr_mutated(cond, out);
+            collect_block_mutated(then_br, out);
+            if let Some(el) = else_br {
+                collect_block_mutated(el, out);
+            }
+        }
+        ExprKind::Block(b) => collect_block_mutated(b, out),
+        _ => {}
+    }
+}
+
 fn owner_is_action(_owner: &str, _name: &str) -> bool {
     // Be conservative for non-local state mutations inside domain actions
     // Wait: we only drop overwritten assignments if the variable is declared locally inside the block!
@@ -639,11 +775,12 @@ fn fold_with_prover(expr: &Expr, env: &Env, findings: &mut Vec<PruneFinding>, su
                     subject: format!("if {} ({})", format_expr_str(&sc), subject),
                     reason: format!("condition proved always true ({}); collapsed to then-branch", pr.method),
                 });
-                return then_br
-                    .tail
-                    .as_deref()
-                    .cloned()
-                    .unwrap_or_else(|| Expr::new(ExprKind::Block(then_br.clone()), expr.span));
+                if then_br.stmts.is_empty() {
+                    if let Some(t) = then_br.tail.as_deref() {
+                        return t.clone();
+                    }
+                }
+                return Expr::new(ExprKind::Block(then_br.clone()), expr.span);
             }
             let neg = crate::types::negate_cond(&sc);
             let pr_f = prove_expr(&neg, env, "if-expr false");
@@ -655,11 +792,12 @@ fn fold_with_prover(expr: &Expr, env: &Env, findings: &mut Vec<PruneFinding>, su
                     reason: format!("condition proved always false ({}); collapsed to else-branch", pr_f.method),
                 });
                 if let Some(el) = else_br {
-                    return el
-                        .tail
-                        .as_deref()
-                        .cloned()
-                        .unwrap_or_else(|| Expr::new(ExprKind::Block(el.clone()), expr.span));
+                    if el.stmts.is_empty() {
+                        if let Some(t) = el.tail.as_deref() {
+                            return t.clone();
+                        }
+                    }
+                    return Expr::new(ExprKind::Block(el.clone()), expr.span);
                 }
             }
             expr.clone()

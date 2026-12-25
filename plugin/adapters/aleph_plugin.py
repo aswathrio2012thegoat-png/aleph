@@ -172,8 +172,8 @@ class AlephClient:
             "openapi": "3.1.0",
             "info": {
                 "title": "ALEPH Universal AI-Agent Plugin API",
-                "version": "0.5.0",
-                "description": "REST/OpenAPI wrapper over ALEPH's pure-Rust MCP server (Math, Logic/SAT, formal proofs, IR1, @ALC1, Sculta-Pipe CAD, app/game/video builder).",
+                "version": "0.6.0",
+                "description": "REST/OpenAPI wrapper over ALEPH's pure-Rust MCP server (Math, Logic/SAT, sound formal proofs, IR1, @ALC1, Sculta-Pipe CAD, app/game/video builder).",
             },
             "servers": [{"url": server_url}],
             "paths": paths,
@@ -195,9 +195,33 @@ def _to_gemini_schema(schema: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def serve_http(client: AlephClient, host: str, port: int) -> None:
+def serve_http(
+    client: AlephClient,
+    host: str,
+    port: int,
+    token: str | None = None,
+    allow_unauthenticated: bool = False,
+) -> None:
+    import hmac
+    import secrets
+
     tool_names = {t["name"] for t in client.list_tools()}
     openapi = client.openapi_spec(f"http://{host}:{port}")
+    max_body_bytes = 2 * 1024 * 1024
+    auth_token = None if allow_unauthenticated else (token or os.environ.get("ALEPH_HTTP_TOKEN") or secrets.token_urlsafe(32))
+
+    allowed_hosts = {
+        f"127.0.0.1:{port}",
+        f"localhost:{port}",
+        f"[::1]:{port}",
+        f"{host}:{port}",
+    }
+    allowed_origins = {
+        f"http://127.0.0.1:{port}",
+        f"http://localhost:{port}",
+        f"http://[::1]:{port}",
+        f"http://{host}:{port}",
+    }
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def _send_json(self, code: int, obj: Any) -> None:
@@ -205,20 +229,59 @@ def serve_http(client: AlephClient, host: str, port: int) -> None:
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
+            self.send_header("X-Content-Type-Options", "nosniff")
             self.end_headers()
             self.wfile.write(body)
 
+        def _check_host_and_origin(self) -> bool:
+            req_host = (self.headers.get("Host") or "").strip().lower()
+            if req_host not in allowed_hosts:
+                self._send_json(403, {"ok": False, "error": f"forbidden Host header: {req_host!r}"})
+                return False
+            origin = self.headers.get("Origin")
+            if origin is not None and origin.strip().lower() not in allowed_origins:
+                self._send_json(403, {"ok": False, "error": f"forbidden cross-origin request from {origin!r}"})
+                return False
+            return True
+
+        def _check_auth(self) -> bool:
+            if auth_token is None:
+                return True
+            header = self.headers.get("Authorization") or ""
+            if not header.startswith("Bearer "):
+                self._send_json(401, {"ok": False, "error": "missing Bearer token"})
+                return False
+            supplied = header[len("Bearer ") :].strip()
+            if not hmac.compare_digest(supplied, auth_token):
+                self._send_json(401, {"ok": False, "error": "invalid Bearer token"})
+                return False
+            return True
+
         def do_GET(self) -> None:  # noqa: N802
+            if not self._check_host_and_origin():
+                return
             if self.path == "/health":
-                self._send_json(200, {"ok": True, "server": "aleph", "version": "0.5.0"})
+                self._send_json(200, {"ok": True, "server": "aleph", "version": "0.6.0", "auth_required": auth_token is not None})
             elif self.path == "/tools":
+                if not self._check_auth():
+                    return
                 self._send_json(200, {"tools": client.list_tools()})
             elif self.path == "/openapi.json":
+                if not self._check_auth():
+                    return
                 self._send_json(200, openapi)
             else:
                 self._send_json(404, {"ok": False, "error": f"not found: {self.path}"})
 
         def do_POST(self) -> None:  # noqa: N802
+            if not self._check_host_and_origin():
+                return
+            if not self._check_auth():
+                return
+            ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if ctype != "application/json":
+                self._send_json(415, {"ok": False, "error": "Content-Type must be application/json"})
+                return
             if not self.path.startswith("/tools/"):
                 self._send_json(404, {"ok": False, "error": "use POST /tools/<tool_name>"})
                 return
@@ -226,21 +289,36 @@ def serve_http(client: AlephClient, host: str, port: int) -> None:
             if name not in tool_names:
                 self._send_json(404, {"ok": False, "error": f"unknown tool '{name}'"})
                 return
-            length = int(self.headers.get("Content-Length", "0"))
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                self._send_json(400, {"ok": False, "error": "invalid Content-Length"})
+                return
+            if length < 0 or length > max_body_bytes:
+                self._send_json(413, {"ok": False, "error": f"request body exceeds {max_body_bytes} bytes"})
+                return
             raw = self.rfile.read(length) if length > 0 else b"{}"
             try:
                 args = json.loads(raw.decode("utf-8"))
-            except json.JSONDecodeError as e:
+            except (UnicodeDecodeError, json.JSONDecodeError) as e:
                 self._send_json(400, {"ok": False, "error": f"invalid JSON: {e}"})
                 return
-            output, is_err = client.call_tool(name, args if isinstance(args, dict) else {})
+            if not isinstance(args, dict):
+                self._send_json(400, {"ok": False, "error": "JSON body must be an object"})
+                return
+            output, is_err = client.call_tool(name, args)
             self._send_json(200 if not is_err else 422, {"ok": not is_err, "output": output})
 
         def log_message(self, fmt: str, *args: Any) -> None:
             sys.stderr.write(f"[aleph-http] {fmt % args}\n")
 
     server = http.server.ThreadingHTTPServer((host, port), Handler)
-    print(f"ALEPH HTTP/OpenAPI server listening on http://{host}:{port} (OpenAPI: /openapi.json)")
+    sys.stderr.write(f"ALEPH HTTP/OpenAPI server listening on http://{host}:{port} (OpenAPI: /openapi.json)\n")
+    if auth_token is not None:
+        sys.stderr.write(f"ALEPH HTTP Bearer token: {auth_token}\n")
+    else:
+        sys.stderr.write("WARNING: running HTTP server with --allow-unauthenticated (Host/Origin/Content-Type checks still active)\n")
+    sys.stderr.flush()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
@@ -250,7 +328,7 @@ def serve_http(client: AlephClient, host: str, port: int) -> None:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="ALEPH v0.5.0 Universal AI-Agent Plugin Adapter")
+    ap = argparse.ArgumentParser(description="ALEPH v0.6.0 Universal AI-Agent Plugin Adapter")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p_call = sub.add_parser("call", help="Invoke an ALEPH MCP tool once")
@@ -260,6 +338,8 @@ def main() -> int:
     p_serve = sub.add_parser("serve", help="Run zero-dep local HTTP/OpenAPI 3.1 server")
     p_serve.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
     p_serve.add_argument("--port", type=int, default=8765, help="Bind port (default: 8765)")
+    p_serve.add_argument("--token", default=None, help="Bearer token (default: ALEPH_HTTP_TOKEN or random CSPRNG)")
+    p_serve.add_argument("--allow-unauthenticated", action="store_true", help="Disable Bearer token auth (unsafe on shared hosts)")
 
     args = ap.parse_args()
     client = AlephClient()
@@ -269,7 +349,7 @@ def main() -> int:
         print(text)
         return 1 if is_err else 0
     if args.cmd == "serve":
-        serve_http(client, args.host, args.port)
+        serve_http(client, args.host, args.port, token=args.token, allow_unauthenticated=args.allow_unauthenticated)
         return 0
     return 1
 

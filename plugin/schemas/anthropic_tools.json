@@ -1,7 +1,7 @@
 [
   {
     "name": "aleph_check",
-    "description": "Type-check, dimensional-unit-check, and formally verify ALEPH source code using the built-in hyper-math prover.",
+    "description": "Type-check, dimensional-unit-check, and formally verify ALEPH source code using the built-in sound hyper-math prover. Returns error if any diagnostic, refutation, or unproved obligation exists.",
     "input_schema": {
       "type": "object",
       "properties": {
@@ -33,7 +33,7 @@
   },
   {
     "name": "aleph_run",
-    "description": "Verify and execute ALEPH code on the built-in bytecode VM (with native Math & Logic builtins). Refuses execution if proofs are refuted or unit errors exist.",
+    "description": "Verify and execute ALEPH code on the built-in bytecode VM (exact checked i64 + BigInt, native Math & Logic builtins). Refuses execution if proofs are refuted or unit/type errors exist.",
     "input_schema": {
       "type": "object",
       "properties": {
@@ -49,7 +49,7 @@
   },
   {
     "name": "aleph_distill",
-    "description": "Run semantic necessity analysis (PDG backward slicing, prover branch/guard subsumption, copy propagation, CSE) and return minimal distilled ALEPH code with savings stats.",
+    "description": "Run sound semantic necessity analysis (PDG backward slicing, prover branch/guard subsumption, mutation-safe copy prop, CSE) and return minimal distilled ALEPH code with savings stats.",
     "input_schema": {
       "type": "object",
       "properties": {
@@ -81,7 +81,7 @@
   },
   {
     "name": "aleph_pack",
-    "description": "Compress ALEPH (.al) source into lossless bijective compact AI wire format (@ALC1).",
+    "description": "Compress ALEPH (.al) source into AST-lossless compact AI wire format (@ALC1; comments dropped).",
     "input_schema": {
       "type": "object",
       "properties": {
@@ -97,7 +97,7 @@
   },
   {
     "name": "aleph_unpack",
-    "description": "Decode lossless @ALC1 wire format back into canonically formatted human ALEPH (.al) code.",
+    "description": "Decode @ALC1 wire format back into canonically formatted human ALEPH (.al) code.",
     "input_schema": {
       "type": "object",
       "properties": {
@@ -156,7 +156,7 @@
   },
   {
     "name": "aleph_cad_inspect",
-    "description": "Inspect Sculta-Pipe 3D CAD mesh blocks in ALEPH code for watertightness (WT), non-manifold edges (NM), boundary edges (B), Euler characteristic, genus, volume, overhang %, and 256x256 bed fit.",
+    "description": "Inspect Sculta-Pipe 3D CAD mesh blocks in ALEPH code for watertightness (WT), directed half-edge winding consistency (FLIP), non-manifold edges (NM), boundary edges (B), Euler characteristic, genus, volume, overhang %, and 256x256 bed fit.",
     "input_schema": {
       "type": "object",
       "properties": {
@@ -172,7 +172,7 @@
   },
   {
     "name": "aleph_build",
-    "description": "Compile ALEPH domain blocks (app/web HTML, game Canvas HTML, Sculta-Pipe CAD .obj/.stl/.3mf/.step/.svg, video .gif/.wav) into a target directory.",
+    "description": "Compile ALEPH domain blocks (app/web HTML, game Canvas HTML, Sculta-Pipe CAD .obj/.stl/.3mf/.step/.svg, video .gif/.wav) into a sandboxed directory inside ALEPH_BUILD_ROOT (default: cwd).",
     "input_schema": {
       "type": "object",
       "properties": {
@@ -182,7 +182,11 @@
         },
         "out_dir": {
           "type": "string",
-          "description": "Directory path to write generated artifacts."
+          "description": "Subdirectory path inside ALEPH_BUILD_ROOT (rejects '..' traversal and symlink escapes)."
+        },
+        "overwrite": {
+          "type": "boolean",
+          "description": "Optional: set true to overwrite existing output files (default: false)."
         }
       },
       "required": [

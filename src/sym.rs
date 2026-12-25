@@ -15,7 +15,7 @@ impl Poly {
 
     pub fn constant(c: f64) -> Self {
         let mut p = Self::zero();
-        if c.abs() > 1e-12 {
+        if c != 0.0 && c.is_finite() {
             p.terms.insert(Vec::new(), c);
         }
         p
@@ -32,7 +32,7 @@ impl Poly {
         for (m, c) in &rhs.terms {
             let entry = out.entry(m.clone()).or_insert(0.0);
             *entry += *c;
-            if entry.abs() < 1e-11 {
+            if *entry == 0.0 {
                 out.remove(m);
             }
         }
@@ -44,7 +44,7 @@ impl Poly {
         for (m, c) in &rhs.terms {
             let entry = out.entry(m.clone()).or_insert(0.0);
             *entry -= *c;
-            if entry.abs() < 1e-11 {
+            if *entry == 0.0 {
                 out.remove(m);
             }
         }
@@ -63,30 +63,25 @@ impl Poly {
                     *merged.entry(v.clone()).or_insert(0) += e;
                 }
                 let key: Vec<(String, u32)> = merged.into_iter().filter(|(_, e)| *e > 0).collect();
-                let entry = out.entry(key).or_insert(0.0);
+                let entry = out.entry(key.clone()).or_insert(0.0);
                 *entry += c1 * c2;
-                if entry.abs() < 1e-11 {
-                    out.remove(
-                        &out.keys()
-                            .find(|k| out.get(*k).map(|v| v.abs() < 1e-11).unwrap_or(false))
-                            .cloned()
-                            .unwrap_or_default(),
-                    );
+                if *entry == 0.0 {
+                    out.remove(&key);
                 }
             }
         }
-        out.retain(|_, v| v.abs() >= 1e-11);
+        out.retain(|_, v| *v != 0.0);
         Poly { terms: out }
     }
 
     pub fn scale(&self, s: f64) -> Poly {
-        if s.abs() < 1e-12 {
+        if s == 0.0 {
             return Poly::zero();
         }
         let mut out = BTreeMap::new();
         for (m, c) in &self.terms {
             let v = c * s;
-            if v.abs() >= 1e-11 {
+            if v != 0.0 {
                 out.insert(m.clone(), v);
             }
         }
@@ -179,7 +174,7 @@ impl Poly {
             let a = *self.terms.get(&vec![(v.clone(), 2)]).unwrap_or(&0.0);
             let b = *self.terms.get(&vec![(v, 1)]).unwrap_or(&0.0);
             let c = *self.terms.get(&Vec::new()).unwrap_or(&0.0);
-            if a > 0.0 && (b * b - 4.0 * a * c) <= 1e-12 {
+            if a > 0.0 && c >= 0.0 && disc_nonpos_sound(a, b, c) {
                 return true;
             }
         }
@@ -198,13 +193,37 @@ impl Poly {
                 xy.sort();
                 let b = *self.terms.get(&xy).unwrap_or(&0.0);
                 let k = *self.terms.get(&Vec::new()).unwrap_or(&0.0);
-                if a >= 0.0 && c >= 0.0 && k >= 0.0 && (b * b - 4.0 * a * c) <= 1e-12 {
+                if a >= 0.0 && c >= 0.0 && k >= 0.0 && disc_nonpos_sound(a, b, c) {
                     return true;
                 }
             }
         }
         false
     }
+}
+
+fn disc_nonpos_sound(a: f64, b: f64, c: f64) -> bool {
+    if !a.is_finite() || !b.is_finite() || !c.is_finite() || a < 0.0 || c < 0.0 {
+        return false;
+    }
+    // Exact fast path for integers and dyadic rationals (e.g. 0.25*a^2 - 0.5*a*b + 0.25*b^2)
+    // scaled by 2^k into exact i128 integers so b^2 - 4*a*c <= 0 is mathematically exact.
+    for k in 0..=20 {
+        let s = (1u64 << k) as f64;
+        let (sa, sb, sc) = (a * s, b * s, c * s);
+        if sa.is_finite() && sb.is_finite() && sc.is_finite()
+            && sa.fract() == 0.0 && sb.fract() == 0.0 && sc.fract() == 0.0
+            && sa.abs() <= 1e12 && sb.abs() <= 1e12 && sc.abs() <= 1e12
+        {
+            let ia = sa as i128;
+            let ib = sb as i128;
+            let ic = sc as i128;
+            return ib * ib <= 4 * ia * ic;
+        }
+    }
+    let lhs = (b * b).next_up();
+    let rhs = (4.0 * a).next_down() * c;
+    lhs <= rhs.next_down()
 }
 
 fn vars_of(p: &Poly) -> std::collections::BTreeSet<String> {
@@ -217,16 +236,34 @@ fn vars_of(p: &Poly) -> std::collections::BTreeSet<String> {
     s
 }
 
+pub const MAX_EXPR_DEPTH: usize = 200;
+
 /// Convert a pure arithmetic expression into a canonical multivariate polynomial if possible.
 pub fn to_poly(e: &Expr) -> Option<Poly> {
+    to_poly_d(e, 0)
+}
+
+fn to_poly_d(e: &Expr, depth: usize) -> Option<Poly> {
+    if depth > MAX_EXPR_DEPTH {
+        return None;
+    }
     match &e.kind {
         ExprKind::Int(v, u) => {
+            if (*v as i128).unsigned_abs() > (1u128 << 53) {
+                return None;
+            }
             let s = u.map(|(_, k)| k).unwrap_or(1.0);
-            Some(Poly::constant((*v as f64) * s))
+            let scaled = (*v as f64) * s;
+            if !scaled.is_finite() {
+                return None;
+            }
+            Some(Poly::constant(scaled))
         }
         ExprKind::Float(v, u) => {
             let s = u.map(|(_, k)| k).unwrap_or(1.0);
-            Some(Poly::constant(*v * s))
+            let scaled = *v * s;
+            if !scaled.is_finite() { return None; }
+            Some(Poly::constant(scaled))
         }
         ExprKind::Var(name) => {
             if name == "pi" {
@@ -239,22 +276,22 @@ pub fn to_poly(e: &Expr) -> Option<Poly> {
                 Some(Poly::var(name))
             }
         }
-        ExprKind::Unary { op: UnOp::Neg, expr } => Some(to_poly(expr)?.scale(-1.0)),
+        ExprKind::Unary { op: UnOp::Neg, expr } => Some(to_poly_d(expr, depth + 1)?.scale(-1.0)),
         ExprKind::Binary { op, lhs, rhs } => {
-            let l = to_poly(lhs)?;
-            let r = to_poly(rhs)?;
+            let l = to_poly_d(lhs, depth + 1)?;
+            let r = to_poly_d(rhs, depth + 1)?;
             match op {
                 BinOp::Add => Some(l.add(&r)),
                 BinOp::Sub => Some(l.sub(&r)),
                 BinOp::Mul => Some(l.mul(&r)),
                 BinOp::Div => {
                     let c = r.as_constant()?;
-                    if c.abs() < 1e-15 { None } else { Some(l.scale(1.0 / c)) }
+                    if c == 0.0 || !c.is_finite() { None } else { Some(l.scale(1.0 / c)) }
                 }
                 BinOp::Pow => {
                     let k = r.as_constant()?;
-                    if k >= 0.0 && (k - k.round()).abs() < 1e-12 {
-                        l.pow_u32(k.round() as u32)
+                    if k >= 0.0 && k.fract() == 0.0 && k <= 8.0 {
+                        l.pow_u32(k as u32)
                     } else {
                         None
                     }
@@ -266,27 +303,46 @@ pub fn to_poly(e: &Expr) -> Option<Poly> {
     }
 }
 
-/// Structural AST equality ignoring spans (used for E-graph & trig rewrites).
+/// Structural AST equality ignoring spans (exact, zero epsilon tolerance).
 pub fn expr_eq(a: &Expr, b: &Expr) -> bool {
+    expr_eq_d(a, b, 0)
+}
+
+fn expr_eq_d(a: &Expr, b: &Expr, depth: usize) -> bool {
+    if depth > MAX_EXPR_DEPTH {
+        return false;
+    }
     match (&a.kind, &b.kind) {
         (ExprKind::Int(x, ux), ExprKind::Int(y, uy)) => x == y && ux == uy,
-        (ExprKind::Float(x, ux), ExprKind::Float(y, uy)) => (x - y).abs() < 1e-12 && ux == uy,
+        (ExprKind::Float(x, ux), ExprKind::Float(y, uy)) => x == y && ux == uy,
         (ExprKind::Bool(x), ExprKind::Bool(y)) => x == y,
         (ExprKind::Str(x), ExprKind::Str(y)) => x == y,
         (ExprKind::Var(x), ExprKind::Var(y)) => x == y,
         (ExprKind::Unary { op: o1, expr: e1 }, ExprKind::Unary { op: o2, expr: e2 }) => {
-            o1 == o2 && expr_eq(e1, e2)
+            o1 == o2 && expr_eq_d(e1, e2, depth + 1)
         }
         (
             ExprKind::Binary { op: o1, lhs: l1, rhs: r1 },
             ExprKind::Binary { op: o2, lhs: l2, rhs: r2 },
-        ) => o1 == o2 && expr_eq(l1, l2) && expr_eq(r1, r2),
+        ) => o1 == o2 && expr_eq_d(l1, l2, depth + 1) && expr_eq_d(r1, r2, depth + 1),
         (ExprKind::NamedCall { name: n1, args: a1 }, ExprKind::NamedCall { name: n2, args: a2 }) => {
             n1 == n2
                 && a1.len() == a2.len()
-                && a1.iter().zip(a2).all(|(x, y)| x.key == y.key && expr_eq(&x.value, &y.value))
+                && a1.iter().zip(a2).all(|(x, y)| x.key == y.key && expr_eq_d(&x.value, &y.value, depth + 1))
         }
         _ => false,
+    }
+}
+
+/// Extract exact dimensionless i128 integer value if expression is a pure integer literal/negation.
+pub fn as_exact_i128(e: &Expr) -> Option<i128> {
+    match &e.kind {
+        ExprKind::Int(v, None) => Some(*v as i128),
+        ExprKind::Int(v, Some((_, s))) if *s >= 1.0 && s.fract() == 0.0 && *s <= 1e12 => {
+            (*v as i128).checked_mul(*s as i128)
+        }
+        ExprKind::Unary { op: UnOp::Neg, expr } => as_exact_i128(expr)?.checked_neg(),
+        _ => None,
     }
 }
 
@@ -306,16 +362,34 @@ pub fn as_num(e: &Expr) -> Option<f64> {
 /// Rewrite/simplify an expression using algebraic, boolean, and trigonometric identities.
 /// Returns (simplified_expr, optional_reason_if_changed).
 pub fn simplify_expr(e: &Expr) -> (Expr, Option<String>) {
+    simplify_expr_d(e, 0)
+}
+
+fn simplify_expr_d(e: &Expr, depth: usize) -> (Expr, Option<String>) {
+    if depth > MAX_EXPR_DEPTH {
+        return (e.clone(), None);
+    }
     let sp = e.span;
     match &e.kind {
         ExprKind::Unary { op, expr } => {
-            let (inner, r1) = simplify_expr(expr);
+            let (inner, r1) = simplify_expr_d(expr, depth + 1);
             let mut reason = r1;
             let res = match op {
                 UnOp::Neg => {
-                    if let Some(v) = as_num(&inner) {
-                        reason = Some("constant fold (-c)".into());
-                        Expr::new(num_kind(-v), sp)
+                    if let ExprKind::Int(v, u) = inner.kind {
+                        if let Some(nv) = v.checked_neg() {
+                            reason = Some("constant fold (-c)".into());
+                            Expr::new(ExprKind::Int(nv, u), sp)
+                        } else {
+                            Expr::new(ExprKind::Unary { op: UnOp::Neg, expr: Box::new(inner) }, sp)
+                        }
+                    } else if let Some(v) = as_num(&inner) {
+                        if !matches!(inner.kind, ExprKind::Int(_, _)) {
+                            reason = Some("constant fold (-c)".into());
+                            Expr::new(ExprKind::Float(-v, None), sp)
+                        } else {
+                            Expr::new(ExprKind::Unary { op: UnOp::Neg, expr: Box::new(inner) }, sp)
+                        }
                     } else if let ExprKind::Unary { op: UnOp::Neg, expr: x } = &inner.kind {
                         reason = Some("double negation (--x -> x)".into());
                         (**x).clone()
@@ -338,32 +412,74 @@ pub fn simplify_expr(e: &Expr) -> (Expr, Option<String>) {
             (res, reason)
         }
         ExprKind::Binary { op, lhs, rhs } => {
-            let (l, r1) = simplify_expr(lhs);
-            let (r, r2) = simplify_expr(rhs);
+            let (l, r1) = simplify_expr_d(lhs, depth + 1);
+            let (r, r2) = simplify_expr_d(rhs, depth + 1);
             let mut reason = r1.or(r2);
 
-            // Constant folding
-            if let (Some(a), Some(b)) = (as_num(&l), as_num(&r)) {
-                let folded = match op {
-                    BinOp::Add => Some(Expr::new(num_kind(a + b), sp)),
-                    BinOp::Sub => Some(Expr::new(num_kind(a - b), sp)),
-                    BinOp::Mul => Some(Expr::new(num_kind(a * b), sp)),
-                    BinOp::Div if b.abs() > 1e-15 => Some(Expr::new(num_kind(a / b), sp)),
-                    BinOp::Mod if b.abs() > 1e-15 => Some(Expr::new(num_kind(a % b), sp)),
-                    BinOp::Pow => {
-                        let v = a.powf(b);
-                        if v.is_finite() { Some(Expr::new(num_kind(v), sp)) } else { None }
-                    }
-                    BinOp::Eq => Some(Expr::new(ExprKind::Bool((a - b).abs() < 1e-12), sp)),
-                    BinOp::Ne => Some(Expr::new(ExprKind::Bool((a - b).abs() >= 1e-12), sp)),
-                    BinOp::Lt => Some(Expr::new(ExprKind::Bool(a < b), sp)),
-                    BinOp::Le => Some(Expr::new(ExprKind::Bool(a <= b), sp)),
-                    BinOp::Gt => Some(Expr::new(ExprKind::Bool(a > b), sp)),
-                    BinOp::Ge => Some(Expr::new(ExprKind::Bool(a >= b), sp)),
+            // 1. Exact integer constant folding (never rounds through f64!)
+            if let (Some(a), Some(b)) = (as_exact_i128(&l), as_exact_i128(&r)) {
+                let int_fold = match op {
+                    BinOp::Add => a.checked_add(b).and_then(|v| i64::try_from(v).ok()).map(|v| ExprKind::Int(v, None)),
+                    BinOp::Sub => a.checked_sub(b).and_then(|v| i64::try_from(v).ok()).map(|v| ExprKind::Int(v, None)),
+                    BinOp::Mul => a.checked_mul(b).and_then(|v| i64::try_from(v).ok()).map(|v| ExprKind::Int(v, None)),
+                    BinOp::Div if b != 0 && a % b == 0 => i64::try_from(a / b).ok().map(|v| ExprKind::Int(v, None)),
+                    BinOp::Mod if b != 0 => i64::try_from(a % b).ok().map(|v| ExprKind::Int(v, None)),
+                    BinOp::Pow if b >= 0 && b <= 63 => a.checked_pow(b as u32).and_then(|v| i64::try_from(v).ok()).map(|v| ExprKind::Int(v, None)),
+                    BinOp::Eq => Some(ExprKind::Bool(a == b)),
+                    BinOp::Ne => Some(ExprKind::Bool(a != b)),
+                    BinOp::Lt => Some(ExprKind::Bool(a < b)),
+                    BinOp::Le => Some(ExprKind::Bool(a <= b)),
+                    BinOp::Gt => Some(ExprKind::Bool(a > b)),
+                    BinOp::Ge => Some(ExprKind::Bool(a >= b)),
                     _ => None,
                 };
-                if let Some(f) = folded {
-                    return (f, Some(format!("constant fold ({})", op.as_str())));
+                if let Some(k) = int_fold {
+                    return (Expr::new(k, sp), Some(format!("exact int fold ({})", op.as_str())));
+                }
+            }
+
+            // 2. Float constant folding (exact comparisons, no >2^53 Int coercion, no fake epsilons!)
+            let l_is_big_int = matches!(l.kind, ExprKind::Int(v, _) if (v as i128).unsigned_abs() > (1u128 << 53));
+            let r_is_big_int = matches!(r.kind, ExprKind::Int(v, _) if (v as i128).unsigned_abs() > (1u128 << 53));
+            if !l_is_big_int && !r_is_big_int {
+                if let (Some(a), Some(b)) = (as_num(&l), as_num(&r)) {
+                    let folded = match op {
+                        BinOp::Add => Some(Expr::new(num_kind(a + b), sp)),
+                        BinOp::Sub => Some(Expr::new(num_kind(a - b), sp)),
+                        BinOp::Mul => Some(Expr::new(num_kind(a * b), sp)),
+                        BinOp::Div if b != 0.0 => Some(Expr::new(num_kind(a / b), sp)),
+                        BinOp::Mod if b != 0.0 => Some(Expr::new(num_kind(a % b), sp)),
+                        BinOp::Pow => {
+                            if a == 0.0 && b < 0.0 {
+                                None
+                            } else {
+                                let v = a.powf(b);
+                                if v.is_finite() { Some(Expr::new(num_kind(v), sp)) } else { None }
+                            }
+                        }
+                        BinOp::Eq if !matches!(l.kind, ExprKind::Var(_)) && !matches!(r.kind, ExprKind::Var(_)) => {
+                            Some(Expr::new(ExprKind::Bool(a == b), sp))
+                        }
+                        BinOp::Ne if !matches!(l.kind, ExprKind::Var(_)) && !matches!(r.kind, ExprKind::Var(_)) => {
+                            Some(Expr::new(ExprKind::Bool(a != b), sp))
+                        }
+                        BinOp::Lt if !matches!(l.kind, ExprKind::Var(_)) && !matches!(r.kind, ExprKind::Var(_)) => {
+                            Some(Expr::new(ExprKind::Bool(a < b), sp))
+                        }
+                        BinOp::Le if !matches!(l.kind, ExprKind::Var(_)) && !matches!(r.kind, ExprKind::Var(_)) => {
+                            Some(Expr::new(ExprKind::Bool(a <= b), sp))
+                        }
+                        BinOp::Gt if !matches!(l.kind, ExprKind::Var(_)) && !matches!(r.kind, ExprKind::Var(_)) => {
+                            Some(Expr::new(ExprKind::Bool(a > b), sp))
+                        }
+                        BinOp::Ge if !matches!(l.kind, ExprKind::Var(_)) && !matches!(r.kind, ExprKind::Var(_)) => {
+                            Some(Expr::new(ExprKind::Bool(a >= b), sp))
+                        }
+                        _ => None,
+                    };
+                    if let Some(f) = folded {
+                        return (f, Some(format!("constant fold ({})", op.as_str())));
+                    }
                 }
             }
 
@@ -381,7 +497,7 @@ pub fn simplify_expr(e: &Expr) -> (Expr, Option<String>) {
                 }
             }
 
-            // Algebraic & Pythagorean identities
+            // Algebraic & Pythagorean identities (exact zero/one only!)
             match op {
                 BinOp::Add => {
                     if is_zero(&l) {
@@ -466,7 +582,7 @@ pub fn simplify_expr(e: &Expr) -> (Expr, Option<String>) {
             if reason.is_none() {
                 if let Some(p) = to_poly(&Expr::new(ExprKind::Binary { op: *op, lhs: Box::new(l.clone()), rhs: Box::new(r.clone()) }, sp)) {
                     if let Some(c) = p.as_constant() {
-                        if matches!(op, BinOp::Sub | BinOp::Add | BinOp::Mul) && (c.abs() < 1e-12) {
+                        if matches!(op, BinOp::Sub | BinOp::Add | BinOp::Mul) && c == 0.0 {
                             reason = Some("polynomial cancellation to 0".into());
                             return (Expr::new(ExprKind::Int(0, None), sp), reason);
                         }
@@ -480,7 +596,7 @@ pub fn simplify_expr(e: &Expr) -> (Expr, Option<String>) {
             let mut new_args = Vec::new();
             let mut reason = None;
             for a in args {
-                let (sv, sr) = simplify_expr(&a.value);
+                let (sv, sr) = simplify_expr_d(&a.value, depth + 1);
                 if reason.is_none() {
                     reason = sr;
                 }
@@ -515,7 +631,7 @@ pub fn simplify_expr(e: &Expr) -> (Expr, Option<String>) {
             (Expr::new(ExprKind::NamedCall { name: name.clone(), args: new_args }, sp), reason)
         }
         ExprKind::If { cond, then_br, else_br } => {
-            let (sc, sr) = simplify_expr(cond);
+            let (sc, sr) = simplify_expr_d(cond, depth + 1);
             if let ExprKind::Bool(b) = sc.kind {
                 if b {
                     let chosen = then_br.tail.clone().map(|t| *t).unwrap_or_else(|| Expr::new(ExprKind::Block(then_br.clone()), sp));
@@ -532,24 +648,32 @@ pub fn simplify_expr(e: &Expr) -> (Expr, Option<String>) {
 }
 
 fn num_kind(v: f64) -> ExprKind {
-    if v.fract().abs() < 1e-12 && v.abs() < 1e15 {
-        ExprKind::Int(v.round() as i64, None)
+    if v.is_finite() && v.fract() == 0.0 && v.abs() <= 9007199254740992.0 {
+        ExprKind::Int(v as i64, None)
     } else {
         ExprKind::Float(v, None)
     }
 }
 
 fn is_zero(e: &Expr) -> bool {
-    as_num(e).map(|v| v.abs() < 1e-12).unwrap_or(false)
+    match &e.kind {
+        ExprKind::Int(0, None) => true,
+        ExprKind::Float(v, None) => *v == 0.0,
+        _ => false,
+    }
 }
 
 fn is_one(e: &Expr) -> bool {
-    as_num(e).map(|v| (v - 1.0).abs() < 1e-12).unwrap_or(false)
+    match &e.kind {
+        ExprKind::Int(1, None) => true,
+        ExprKind::Float(v, None) => *v == 1.0,
+        _ => false,
+    }
 }
 
 fn trig_sq_arg(e: &Expr, fname: &str) -> Option<Expr> {
     match &e.kind {
-        ExprKind::Binary { op: BinOp::Pow, lhs, rhs } if as_num(rhs).map(|v| (v - 2.0).abs() < 1e-12).unwrap_or(false) => {
+        ExprKind::Binary { op: BinOp::Pow, lhs, rhs } if as_num(rhs) == Some(2.0) => {
             if let ExprKind::NamedCall { name, args } = &lhs.kind {
                 if name == fname && args.len() == 1 {
                     return Some(args[0].value.clone());

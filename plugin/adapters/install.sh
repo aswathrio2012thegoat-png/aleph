@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Universal installer for the ALEPH v0.5.0 AI-Agent Plugin.
+# Universal installer for the ALEPH v0.6.0 AI-Agent Plugin.
 # Builds `aleph` (if needed), installs it to ~/.local/bin/aleph, and prints
 # exact copy-paste MCP snippets (or installs the Agent Skill into ~/.agents/skills/aleph).
 set -euo pipefail

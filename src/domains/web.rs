@@ -1,10 +1,16 @@
 use crate::ast::*;
-use crate::domains::{get_arg_num, get_arg_str, html_escape};
+use crate::domains::{get_arg_num, get_arg_str, html_escape, is_safe_ident, js_str};
 use crate::printer::format_expr_str;
 use crate::types::VerificationReport;
+use std::collections::{HashMap, HashSet};
 
 /// Compile an `app` or `web` domain declaration into a single zero-dependency HTML/CSS/JS bundle.
 pub fn build_web_html(d: &DomainDecl, report: &VerificationReport) -> String {
+    build_web_html_with_fns(d, report, &[])
+}
+
+/// Same as `build_web_html`, also emitting JS translations of top-level helper `fn`s called by actions.
+pub fn build_web_html_with_fns(d: &DomainDecl, report: &VerificationReport, all_fns: &[FnDecl]) -> String {
     let mut state_decls = Vec::new();
     let mut invariants = Vec::new();
     let mut actions = Vec::new();
@@ -13,13 +19,17 @@ pub fn build_web_html(d: &DomainDecl, report: &VerificationReport) -> String {
     for e in &d.entries {
         match e {
             DomainEntry::State { name, init, .. } => {
-                state_decls.push((name.clone(), expr_to_js(init)));
+                if is_safe_ident(name) {
+                    state_decls.push((name.clone(), expr_to_js(init)));
+                }
             }
             DomainEntry::Invariant { cond, .. } => {
                 invariants.push((format_expr_str(cond), expr_to_js(cond)));
             }
             DomainEntry::Action { name, params, body, .. } => {
-                actions.push((name.clone(), params.clone(), body.clone()));
+                if is_safe_ident(name) {
+                    actions.push((name.clone(), params.clone(), body.clone()));
+                }
             }
             DomainEntry::Node { name, children, .. } if name == "ui" || name == "view" || name == "page" => {
                 ui_children.extend(children.clone());
@@ -30,10 +40,11 @@ pub fn build_web_html(d: &DomainDecl, report: &VerificationReport) -> String {
     }
 
     let state_names: Vec<String> = state_decls.iter().map(|(n, _)| n.clone()).collect();
+    let action_names: HashSet<String> = actions.iter().map(|(n, _, _)| n.clone()).collect();
     let mut html_body = String::new();
     let mut bindings = Vec::new();
     for node in &ui_children {
-        render_ui_node(node, &state_names, &mut html_body, &mut bindings);
+        render_ui_node(node, &state_names, &action_names, &mut html_body, &mut bindings);
     }
 
     let mut js_state = String::from("const S = {\n");
@@ -42,9 +53,59 @@ pub fn build_web_html(d: &DomainDecl, report: &VerificationReport) -> String {
     }
     js_state.push_str("};\n");
 
+    // Collect and emit top-level helper `fn`s transitively referenced by actions/UI
+    let fn_map: HashMap<&str, &FnDecl> = all_fns.iter().map(|f| (f.name.as_str(), f)).collect();
+    let mut needed: Vec<String> = Vec::new();
+    let mut visited: HashSet<String> = HashSet::new();
+    let mut stack: Vec<String> = Vec::new();
+    for (_, _, body) in &actions {
+        collect_block_calls(body, &mut stack);
+    }
+    for e in &ui_children {
+        collect_entry_calls(e, &mut stack);
+    }
+    while let Some(cname) = stack.pop() {
+        if visited.contains(&cname) || action_names.contains(&cname) {
+            continue;
+        }
+        if let Some(f) = fn_map.get(cname.as_str()) {
+            if is_safe_ident(&f.name) {
+                visited.insert(cname.clone());
+                needed.push(cname);
+                collect_block_calls(&f.body, &mut stack);
+            }
+        }
+    }
+    let mut js_helpers = String::new();
+    for hname in &needed {
+        if let Some(f) = fn_map.get(hname.as_str()) {
+            let plist = f
+                .params
+                .iter()
+                .filter(|p| is_safe_ident(&p.name))
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            js_helpers.push_str(&format!("function {}({}) {{\n", f.name, plist));
+            let local_none: &[String] = &[];
+            for s in &f.body.stmts {
+                js_helpers.push_str(&format!("  {}\n", stmt_to_js(s, local_none)));
+            }
+            if let Some(t) = &f.body.tail {
+                js_helpers.push_str(&format!("  return {};\n", expr_to_js(t)));
+            }
+            js_helpers.push_str("}\n");
+        }
+    }
+
     let mut js_actions = String::new();
     for (aname, params, body) in &actions {
-        let plist = params.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", ");
+        let plist = params
+            .iter()
+            .filter(|p| is_safe_ident(&p.name))
+            .map(|p| p.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
         js_actions.push_str(&format!("function {}({}) {{\n", aname, plist));
         for s in &body.stmts {
             js_actions.push_str(&format!("  {}\n", stmt_to_js(s, &state_names)));
@@ -152,6 +213,7 @@ r#"<!DOCTYPE html>
 <script>
 const PROVED_COUNT = {proved_count};
 {js_state}
+{js_helpers}
 {js_actions}
 {js_invs}
 {js_render}
@@ -165,6 +227,7 @@ render();
         body = html_body,
         proved_count = report.proved_count(),
         js_state = js_state,
+        js_helpers = js_helpers,
         js_actions = js_actions,
         js_invs = js_invs,
         js_render = js_render,
@@ -174,6 +237,7 @@ render();
 fn render_ui_node(
     entry: &DomainEntry,
     state_names: &[String],
+    action_names: &HashSet<String>,
     out: &mut String,
     bindings: &mut Vec<String>,
 ) {
@@ -194,14 +258,14 @@ fn render_ui_node(
                 out.push_str(&format!("<h2>{}</h2>", html_escape(&t)));
             }
             for c in children {
-                render_ui_node(c, state_names, out, bindings);
+                render_ui_node(c, state_names, action_names, out, bindings);
             }
             out.push_str("</div>\n");
         }
         "row" | "col" | "grid" | "nav" => {
             out.push_str(&format!("<div class=\"{}\">", name));
             for c in children {
-                render_ui_node(c, state_names, out, bindings);
+                render_ui_node(c, state_names, action_names, out, bindings);
             }
             out.push_str("</div>\n");
         }
@@ -226,41 +290,60 @@ fn render_ui_node(
                 "<div class=\"stat\"><div class=\"stat-label\">{}</div><div class=\"stat-val\" id=\"{}\">—</div></div>\n",
                 html_escape(&lbl), id
             ));
+            let unit_prefix = if unit == "$" { format!("{} + ", js_str("$")) } else { String::new() };
+            let unit_suffix = if unit != "$" && !unit.is_empty() {
+                format!(" + {}", js_str(&format!(" {}", unit)))
+            } else {
+                String::new()
+            };
             bindings.push(format!(
                 "document.getElementById('{id}').textContent = {unit_prefix}Number({expr}).toLocaleString(undefined, {{maximumFractionDigits:2}}){unit_suffix};",
                 id = id,
                 expr = expr,
-                unit_prefix = if unit == "$" { "'$' + " } else { "" },
-                unit_suffix = if unit != "$" && !unit.is_empty() { format!(" + ' {}'", unit) } else { String::new() }
+                unit_prefix = unit_prefix,
+                unit_suffix = unit_suffix
             ));
         }
         "btn" | "button" => {
             let lbl = get_arg_str(args, "label", 0).or_else(|| label.clone()).unwrap_or_else(|| "Run".into());
-            let onclick = args
+            // Restrict on_click strictly to calls targeting declared action names!
+            let safe_onclick = args
                 .iter()
                 .find(|a| a.key.as_deref() == Some("on_click"))
-                .map(|a| expr_to_js(&a.value))
+                .and_then(|a| safe_action_call(&a.value, action_names))
                 .unwrap_or_default();
-            out.push_str(&format!(
-                "<button onclick=\"{}\">{}</button>\n",
-                html_escape(&onclick),
-                html_escape(&lbl)
-            ));
+            if safe_onclick.is_empty() {
+                out.push_str(&format!("<button disabled title=\"undeclared action\">{}</button>\n", html_escape(&lbl)));
+            } else {
+                out.push_str(&format!(
+                    "<button onclick=\"{}\">{}</button>\n",
+                    html_escape(&safe_onclick),
+                    html_escape(&lbl)
+                ));
+            }
         }
         "slider" => {
             let id = format!("sl_{}", bindings.len());
             let lbl = get_arg_str(args, "label", 0).unwrap_or_else(|| "Value".into());
-            let bind = get_arg_str(args, "bind", 1).unwrap_or_else(|| "x".into());
+            let bind = get_arg_str(args, "bind", 1).unwrap_or_default();
             let min = get_arg_num(args, "min", 2).unwrap_or(0.0);
             let max = get_arg_num(args, "max", 3).unwrap_or(100.0);
-            out.push_str(&format!(
-                "<label class=\"ctrl\"><span>{} (<strong id=\"{id}_v\"></strong>)</span><input id=\"{id}\" type=\"range\" min=\"{min}\" max=\"{max}\" oninput=\"S.{bind}=Number(this.value);render()\"></label>\n",
-                html_escape(&lbl), id = id, min = min, max = max, bind = bind
-            ));
-            bindings.push(format!(
-                "document.getElementById('{id}').value = S.{bind}; document.getElementById('{id}_v').textContent = Math.round(S.{bind}*100)/100;",
-                id = id, bind = bind
-            ));
+            // Only bind sliders to declared, safe state identifiers!
+            if !is_safe_ident(&bind) || !state_names.contains(&bind) {
+                out.push_str(&format!(
+                    "<label class=\"ctrl\"><span>{} (unbound state)</span><input id=\"{id}\" type=\"range\" min=\"{min}\" max=\"{max}\" disabled></label>\n",
+                    html_escape(&lbl), id = id, min = min, max = max
+                ));
+            } else {
+                out.push_str(&format!(
+                    "<label class=\"ctrl\"><span>{} (<strong id=\"{id}_v\"></strong>)</span><input id=\"{id}\" type=\"range\" min=\"{min}\" max=\"{max}\" oninput=\"S.{bind}=Number(this.value);render()\"></label>\n",
+                    html_escape(&lbl), id = id, min = min, max = max, bind = bind
+                ));
+                bindings.push(format!(
+                    "document.getElementById('{id}').value = S.{bind}; document.getElementById('{id}_v').textContent = Math.round(S.{bind}*100)/100;",
+                    id = id, bind = bind
+                ));
+            }
         }
         "progress" | "bar" => {
             let id = format!("pb_{}", bindings.len());
@@ -283,20 +366,129 @@ fn render_ui_node(
         _ => {
             out.push_str(&format!("<div class=\"card\"><strong>{}</strong>", html_escape(name)));
             for c in children {
-                render_ui_node(c, state_names, out, bindings);
+                render_ui_node(c, state_names, action_names, out, bindings);
             }
             out.push_str("</div>\n");
         }
     }
 }
 
+fn safe_action_call(e: &Expr, action_names: &HashSet<String>) -> Option<String> {
+    match &e.kind {
+        ExprKind::NamedCall { name, args } if is_safe_ident(name) && action_names.contains(name) => {
+            let mut safe_args = Vec::with_capacity(args.len());
+            for a in args {
+                safe_args.push(safe_onclick_arg(&a.value)?);
+            }
+            Some(format!("{}({})", name, safe_args.join(", ")))
+        }
+        ExprKind::Var(name) if is_safe_ident(name) && action_names.contains(name) => {
+            Some(format!("{}()", name))
+        }
+        _ => None,
+    }
+}
+
+fn safe_onclick_arg(e: &Expr) -> Option<String> {
+    match &e.kind {
+        ExprKind::Int(v, u) => Some(format!("{}", (*v as f64) * u.map(|(_, s)| s).unwrap_or(1.0))),
+        ExprKind::Float(v, u) => {
+            let n = *v * u.map(|(_, s)| s).unwrap_or(1.0);
+            if n.is_finite() { Some(format!("{}", n)) } else { None }
+        }
+        ExprKind::Bool(b) => Some(if *b { "true" } else { "false" }.into()),
+        ExprKind::Str(s) => Some(js_str(s)),
+        ExprKind::Unary { op: UnOp::Neg, expr } => Some(format!("(-{})", safe_onclick_arg(expr)?)),
+        _ => None,
+    }
+}
+
+fn collect_entry_calls(e: &DomainEntry, out: &mut Vec<String>) {
+    match e {
+        DomainEntry::Action { body, .. } | DomainEntry::Handler { body, .. } => collect_block_calls(body, out),
+        DomainEntry::Node { args, children, .. } => {
+            for a in args {
+                collect_expr_calls(&a.value, out);
+            }
+            for c in children {
+                collect_entry_calls(c, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_block_calls(b: &Block, out: &mut Vec<String>) {
+    for s in &b.stmts {
+        match s {
+            Stmt::Let(l) => collect_expr_calls(&l.init, out),
+            Stmt::Assign { index, value, .. } => {
+                if let Some(i) = index { collect_expr_calls(i, out); }
+                collect_expr_calls(value, out);
+            }
+            Stmt::Assert { cond, .. } => collect_expr_calls(cond, out),
+            Stmt::Return { value, .. } => {
+                if let Some(v) = value { collect_expr_calls(v, out); }
+            }
+            Stmt::Out { value, .. } => collect_expr_calls(value, out),
+            Stmt::For { start, end, body, .. } => {
+                collect_expr_calls(start, out);
+                collect_expr_calls(end, out);
+                collect_block_calls(body, out);
+            }
+            Stmt::While { cond, body, .. } => {
+                collect_expr_calls(cond, out);
+                collect_block_calls(body, out);
+            }
+            Stmt::Expr { expr, .. } => collect_expr_calls(expr, out),
+        }
+    }
+    if let Some(t) = &b.tail {
+        collect_expr_calls(t, out);
+    }
+}
+
+fn collect_expr_calls(e: &Expr, out: &mut Vec<String>) {
+    match &e.kind {
+        ExprKind::NamedCall { name, args } => {
+            out.push(name.clone());
+            for a in args { collect_expr_calls(&a.value, out); }
+        }
+        ExprKind::Unary { expr, .. } => collect_expr_calls(expr, out),
+        ExprKind::Binary { lhs, rhs, .. } | ExprKind::Range(lhs, rhs) | ExprKind::RangeInclusive(lhs, rhs) => {
+            collect_expr_calls(lhs, out);
+            collect_expr_calls(rhs, out);
+        }
+        ExprKind::Index { target, index } => {
+            collect_expr_calls(target, out);
+            collect_expr_calls(index, out);
+        }
+        ExprKind::List(es) => {
+            for x in es { collect_expr_calls(x, out); }
+        }
+        ExprKind::If { cond, then_br, else_br } => {
+            collect_expr_calls(cond, out);
+            collect_block_calls(then_br, out);
+            if let Some(el) = else_br { collect_block_calls(el, out); }
+        }
+        ExprKind::Block(b) => collect_block_calls(b, out),
+        _ => {}
+    }
+}
+
 fn stmt_to_js(s: &Stmt, state_names: &[String]) -> String {
     match s {
-        Stmt::Let(l) => format!("let {} = {};", l.name, scope_state_refs(&expr_to_js(&l.init), state_names)),
-        Stmt::Assign { name, value, .. } => {
+        Stmt::Let(l) if is_safe_ident(&l.name) => {
+            format!("let {} = {};", l.name, scope_state_refs(&expr_to_js(&l.init), state_names))
+        }
+        Stmt::Assign { name, value, .. } if is_safe_ident(name) => {
             let target = if state_names.contains(name) { format!("S.{}", name) } else { name.clone() };
             format!("{} = {};", target, scope_state_refs(&expr_to_js(value), state_names))
         }
+        Stmt::Return { value, .. } => match value {
+            Some(v) => format!("return {};", scope_state_refs(&expr_to_js(v), state_names)),
+            None => "return;".into(),
+        },
         Stmt::Expr { expr, .. } => format!("{};", scope_state_refs(&expr_to_js(expr), state_names)),
         _ => String::new(),
     }
@@ -308,7 +500,7 @@ fn expr_to_js(e: &Expr) -> String {
         ExprKind::Float(v, u) => format!("{}", *v * u.map(|(_, s)| s).unwrap_or(1.0)),
         ExprKind::Bool(b) => if *b { "true" } else { "false" }.into(),
         ExprKind::Str(s) => js_str(s),
-        ExprKind::Var(n) => n.clone(),
+        ExprKind::Var(n) if is_safe_ident(n) => n.clone(),
         ExprKind::Unary { op, expr } => format!("({}{})", match op { UnOp::Neg => "-", UnOp::Not => "!" }, expr_to_js(expr)),
         ExprKind::Binary { op, lhs, rhs } => {
             let l = expr_to_js(lhs);
@@ -319,7 +511,7 @@ fn expr_to_js(e: &Expr) -> String {
                 _ => format!("({} {} {})", l, op.as_str(), r),
             }
         }
-        ExprKind::NamedCall { name, args } => {
+        ExprKind::NamedCall { name, args } if is_safe_ident(name) => {
             let mapped = match name.as_str() {
                 "min" => "Math.min",
                 "max" => "Math.max",
@@ -383,8 +575,4 @@ fn scope_state_refs(js: &str, state_names: &[String]) -> String {
         i += 1;
     }
     out
-}
-
-fn js_str(s: &str) -> String {
-    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }

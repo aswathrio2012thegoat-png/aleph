@@ -1,9 +1,9 @@
-# ALEPH Language Specification (`v0.5.0`)
+# ALEPH Language Specification (`v0.6.0`)
 
 ## Types, Units & Refinements
-- Primitives: `int`, `float`, `bool`, `str`, `void`, `list[T]`, affine `own T`.
+- Primitives: `int` (exact checked 64-bit integer; `BigInt` `u128` for exact combinatorics/`fib_exact`), `float`, `bool`, `str`, `void`, `list[T]`, affine `own T`.
 - Dimensional units ($\mathbb{Z}^6$ abelian group): `m`, `s`, `kg`, `rad`, `px`, `norm`, `Hz`, `mps`, `mps2`, `N`, `J`, `kJ`, `W`, `kW`, `Pa`.
-- Refinements (unit may appear before or after predicate): `int[0..100]`, `float[0..]`, `float[..10]`, `float { m >= 0 } kg`, `float kg { m >= 0 }`.
+- Refinements (unit may appear before or after predicate; bounds scale by unit prefix and are checked at call sites and runtime; empty ranges rejected with `E210`): `int[0..100]`, `float[0..]`, `float[..10]`, `float { m >= 0 } kg`, `float kg { m >= 0 }`.
 
 ## Functions, Contracts & Proofs
 ```aleph
@@ -20,24 +20,24 @@ fn factorial(n: int[0..12]) -> int decreases n {
   return n * factorial(n - 1)
 }
 ```
-Three-valued proof verdicts: `PROVED`, `REFUTED` (concrete counterexample), `UNPROVED` (never silently claimed sound).
+Three-valued proof verdicts: `PROVED`, `REFUTED` (concrete counterexample), `UNPROVED` (`aleph check` / `aleph prove` exit non-zero on `UNPROVED` unless `--allow-unproved` is passed). Mutual recursion SCCs are rejected with `E211`.
 
 ## Control Flow
 - `let x = ...`, `mut x = ...`, compound assigns (`+=`, `-=`, `*=`, `/=`).
 - `if cond { ... } else { ... }` (expression or statement; `BranchSplit` prover support).
-- `for i in 0..n { ... }`, `for i in 0..=n { ... }`, `while cond { ... }`.
+- `for i in 0..n inv P { ... }`, `for i in 0..=n inv P { ... }`, `while c inv P { ... }` (inductive invariant verification + post-loop havoc).
 - Short-circuit `&&` and `||`; logical implication `=>`.
 - `out expr` prints to VM output.
 
 ## Native Math & Logic Builtins (VM)
-`is_prime(n)`, `gcd(a, b)`, `lcm(a, b)`, `mod_pow(b, e, m)`, `totient(n)`, `ncr(n, r)`, `npr(n, r)`, `catalan(n)`, `fib_exact(n)`, `normal_cdf(x, mu, sigma)`, `entropy_bits([...])`, `mat_det2(a, b, c, d)`, `mandelbrot(re, im, max_iter)`, `sha256_hex(s)`, `sat_check(formula)`, `sin`, `cos`, `tan`, `sqrt`, `abs`, `min`, `max`, `clamp`, `floor`, `ceil`, `exp`, `log`, `pow`, `len`.
+`is_prime(n)`, `gcd(a, b)`, `lcm(a, b)`, `mod_pow(b, e, m)` (rejects `m == 0`), `totient(n)`, `ncr(n, r)`, `npr(n, r)`, `catalan(n)`, `fib_exact(n)` (exact up to `F(186)`), `normal_cdf(x, mu, sigma)`, `entropy_bits([...])`, `mat_det2(a, b, c, d)`, `mandelbrot(re, im, max_iter)`, `sha256_hex(s)`, `sat_check(formula)`, `sin`, `cos`, `tan`, `sqrt`, `abs`, `min`, `max`, `clamp`, `floor`, `ceil`, `exp`, `log`, `pow`, `len`.
 
 ## Domain Blocks
-- `app "Name" { ... }` / `web "Name" { ... }` → self-contained reactive HTML.
-- `game "Name" { ... }` → playable HTML5 Canvas2D game.
-- `mesh "Name" { strict = true; solid = gridfinity_bin(2, 1, 6) | align_z0() }` → Sculta-Pipe CAD (`.obj`, `.stl`, `.3mf`, `.step`, `_blueprint.svg`, `_3d.html`) with `WT`/`NM`/`B`/`χ`/`g`/overhang/bed-fit checks.
-- `video "Name" { ... }` → `GIF89a` LZW animation, 16-bit PCM `.wav`, and HTML NLE studio.
+- `app "Name" { ... }` / `web "Name" { ... }` → self-contained XSS-escaped reactive HTML (emits helper `fn`s called by actions).
+- `game "Name" { ... }` → playable HTML5 Canvas2D game (CSS color allowlist).
+- `mesh "Name" { strict = true; solid = gridfinity_bin(2, 1, 6) | align_z0() }` → Sculta-Pipe CAD (`.obj`, `.stl`, `.3mf`, `.step` `'aleph-0.6'`, `_blueprint.svg`, `_3d.html`) with `WT`/`FLIP`/`NM`/`B`/`χ`/`g`/overhang/bed-fit checks and BFS half-edge outward winding propagation.
+- `video "Name" { ... }` → `GIF89a` LZW animation, 16-bit PCM `.wav`, and escaped HTML NLE studio.
 
 ## Dual Wire Formats
-- `@ALC1` (`aleph pack`/`unpack`): lossless compact AI wire format (~43% smaller bytes on `examples/proofs.al`).
+- `@ALC1` (`aleph pack`/`unpack`): AST-lossless compact AI wire format (comments dropped by lexer; on `examples/proofs.al`, `735 B` vs `1,001 B` comment-free `fmt` = `26.6%` smaller, vs `1,296 B` commented original = `43.3%` smaller; `gzip -9` of original = `684 B`).
 - `@IR1` (`aleph ir`): canonical explicit S-expression tree carrying types, refinements, contracts, call dependencies, SCC cycle checks, and propositional precondition SAT warnings.

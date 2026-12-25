@@ -1,10 +1,10 @@
 [package]
 name = "aleph"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 license = "MIT"
 readme = "README.md"
-description = "AI-native computational language, hyper-math prover, pure-Rust Math & Logic engines, Universal IR1, Sculta-Pipe CAD, and built-in MCP server plugin for AI agents — zero external dependencies, <1 MB binary."
+description = "AI-native computational language, sound hyper-math prover, pure-Rust Math & Logic engines, Universal IR1, Sculta-Pipe CAD, and built-in MCP server plugin for AI agents — zero external dependencies, ~1 MB core (<10 MB target)."
 keywords = ["ai", "programming-language", "mcp", "formal-verification", "cad"]
 categories = ["compilers", "command-line-utilities", "mathematics", "science"]
 
@@ -19,4 +19,3 @@ opt-level = "z"
 lto = true
 codegen-units = 1
 strip = true
-panic = "abort"

@@ -4,6 +4,8 @@ use std::fmt;
 
 #[derive(Debug, Clone)]
 pub enum Value {
+    Int(i64),
+    BigInt(u128),
     Num(f64),
     Bool(bool),
     Str(String),
@@ -14,14 +16,35 @@ pub enum Value {
 impl Value {
     pub fn as_num(&self) -> Result<f64, String> {
         match self {
+            Value::Int(v) => Ok(*v as f64),
+            Value::BigInt(v) => Ok(*v as f64),
             Value::Num(v) => Ok(*v),
             Value::Bool(b) => Ok(if *b { 1.0 } else { 0.0 }),
             other => Err(format!("expected number, got {}", other)),
         }
     }
+    pub fn as_i128(&self) -> Result<i128, String> {
+        match self {
+            Value::Int(v) => Ok(*v as i128),
+            Value::BigInt(v) => i128::try_from(*v).map_err(|_| "integer exceeds i128".to_string()),
+            Value::Num(v) if v.is_finite() && v.fract() == 0.0 && v.abs() <= 9007199254740992.0 => Ok(*v as i128),
+            Value::Num(v) => Err(format!("expected exact integer, got float {}", v)),
+            other => Err(format!("expected integer, got {}", other)),
+        }
+    }
+    pub fn as_u64(&self) -> Result<u64, String> {
+        match self {
+            Value::Int(v) if *v >= 0 => Ok(*v as u64),
+            Value::BigInt(v) => u64::try_from(*v).map_err(|_| "integer exceeds u64".to_string()),
+            Value::Num(v) if v.is_finite() && *v >= 0.0 && v.fract() == 0.0 && *v <= 9007199254740992.0 => Ok(*v as u64),
+            other => Err(format!("expected non-negative exact integer, got {}", other)),
+        }
+    }
     pub fn as_bool(&self) -> Result<bool, String> {
         match self {
             Value::Bool(b) => Ok(*b),
+            Value::Int(v) => Ok(*v != 0),
+            Value::BigInt(v) => Ok(*v != 0),
             Value::Num(v) => Ok(*v != 0.0),
             other => Err(format!("expected bool, got {}", other)),
         }
@@ -31,9 +54,11 @@ impl Value {
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Value::Int(v) => write!(f, "{}", v),
+            Value::BigInt(v) => write!(f, "{}", v),
             Value::Num(v) => {
-                if v.fract().abs() < 1e-12 && v.abs() < 1e15 {
-                    write!(f, "{}", v.round() as i64)
+                if v.is_finite() && v.fract() == 0.0 && v.abs() < 1e15 {
+                    write!(f, "{}", *v as i64)
                 } else {
                     write!(f, "{:.6}", v)
                 }
@@ -78,6 +103,7 @@ enum Op {
 #[derive(Debug, Clone)]
 struct CompiledFn {
     params: Vec<String>,
+    param_bounds: Vec<(Option<f64>, Option<f64>)>,
     locals_count: usize,
     code: Vec<Op>,
 }
@@ -206,8 +232,21 @@ impl Compiler {
     fn compile_expr(&mut self, e: &Expr) {
         match &e.kind {
             ExprKind::Int(v, u) => {
-                let scale = u.map(|(_, s)| s).unwrap_or(1.0);
-                self.code.push(Op::Push(Value::Num((*v as f64) * scale)));
+                if let Some((_, scale)) = u {
+                    if *scale == 1.0 {
+                        self.code.push(Op::Push(Value::Int(*v)));
+                    } else if scale.fract() == 0.0 && *scale >= 1.0 && *scale <= 1e9 {
+                        if let Some(sv) = v.checked_mul(*scale as i64) {
+                            self.code.push(Op::Push(Value::Int(sv)));
+                        } else {
+                            self.code.push(Op::Push(Value::Num((*v as f64) * scale)));
+                        }
+                    } else {
+                        self.code.push(Op::Push(Value::Num((*v as f64) * scale)));
+                    }
+                } else {
+                    self.code.push(Op::Push(Value::Int(*v)));
+                }
             }
             ExprKind::Float(v, u) => {
                 let scale = u.map(|(_, s)| s).unwrap_or(1.0);
@@ -310,10 +349,19 @@ impl Compiler {
     }
 }
 
+#[derive(Debug)]
 pub struct VmResult {
     pub value: Value,
     pub outputs: Vec<String>,
     pub instructions_executed: usize,
+}
+
+pub fn max_step_budget() -> usize {
+    std::env::var("ALEPH_MAX_STEPS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(10_000_000)
 }
 
 pub fn run_program(prog: &Program) -> Result<VmResult, String> {
@@ -321,16 +369,29 @@ pub fn run_program(prog: &Program) -> Result<VmResult, String> {
     let mut globals: HashMap<String, Value> = HashMap::new();
     let mut outputs: Vec<String> = Vec::new();
     let mut steps = 0usize;
+    let max_steps = max_step_budget();
 
     for item in &prog.items {
         if let Item::Fn(f) = item {
             let mut c = Compiler::new(&f.params);
             c.compile_block(&f.body, true);
             c.code.push(Op::Return);
+            let param_bounds = f.params.iter().map(|p| {
+                let s = p.ty.unit_scale.unwrap_or(1.0);
+                match &p.ty.refine {
+                    Some(Refine::Range(lo_e, hi_e)) => {
+                        let lo = crate::sym::as_num(lo_e).filter(|x| x.is_finite()).map(|x| x * s);
+                        let hi = crate::sym::as_num(hi_e).filter(|x| x.is_finite()).map(|x| x * s);
+                        (lo, hi)
+                    }
+                    _ => (None, None),
+                }
+            }).collect();
             fns.insert(
                 f.name.clone(),
                 CompiledFn {
                     params: f.params.iter().map(|p| p.name.clone()).collect(),
+                    param_bounds,
                     locals_count: c.locals.len(),
                     code: c.code,
                 },
@@ -343,8 +404,13 @@ pub fn run_program(prog: &Program) -> Result<VmResult, String> {
             let mut c = Compiler::new(&[]);
             c.compile_expr(&l.init);
             c.code.push(Op::Return);
-            let cf = CompiledFn { params: Vec::new(), locals_count: c.locals.len(), code: c.code };
-            let v = exec_fn(&cf, &[], &fns, &mut globals, &mut outputs, &mut steps, 0)?;
+            let cf = CompiledFn {
+                params: Vec::new(),
+                param_bounds: Vec::new(),
+                locals_count: c.locals.len(),
+                code: c.code,
+            };
+            let v = exec_fn(&cf, &[], &fns, &mut globals, &mut outputs, &mut steps, max_steps, 0)?;
             if l.is_out {
                 outputs.push(format!("{}", v));
             }
@@ -353,7 +419,7 @@ pub fn run_program(prog: &Program) -> Result<VmResult, String> {
     }
 
     let val = if let Some(main_fn) = fns.get("main") {
-        exec_fn(main_fn, &[], &fns, &mut globals, &mut outputs, &mut steps, 0)?
+        exec_fn(main_fn, &[], &fns, &mut globals, &mut outputs, &mut steps, max_steps, 0)?
     } else {
         Value::Void
     };
@@ -368,6 +434,7 @@ fn exec_fn(
     globals: &mut HashMap<String, Value>,
     outputs: &mut Vec<String>,
     steps: &mut usize,
+    max_steps: usize,
     depth: usize,
 ) -> Result<Value, String> {
     if depth > 256 {
@@ -375,6 +442,21 @@ fn exec_fn(
     }
     let mut locals = vec![Value::Void; f.locals_count];
     for (i, a) in args.iter().enumerate() {
+        if let Some((lo_opt, hi_opt)) = f.param_bounds.get(i) {
+            if lo_opt.is_some() || hi_opt.is_some() {
+                let x = a.as_num()?;
+                if let Some(lo) = lo_opt {
+                    if x < *lo {
+                        return Err(format!("refinement violation for param '{}': {} < {}", f.params[i], a, lo));
+                    }
+                }
+                if let Some(hi) = hi_opt {
+                    if x > *hi {
+                        return Err(format!("refinement violation for param '{}': {} > {}", f.params[i], a, hi));
+                    }
+                }
+            }
+        }
         if i < locals.len() {
             locals[i] = a.clone();
         }
@@ -384,8 +466,8 @@ fn exec_fn(
 
     while ip < f.code.len() {
         *steps += 1;
-        if *steps > 2_000_000 {
-            return Err("execution step budget exceeded".into());
+        if *steps > max_steps {
+            return Err(format!("execution step budget exceeded ({})", max_steps));
         }
         let op = &f.code[ip];
         ip += 1;
@@ -405,6 +487,9 @@ fn exec_fn(
                 globals.insert(n.clone(), v);
             }
             Op::MakeList(k) => {
+                if *k > 100_000 {
+                    return Err(format!("list literal too large ({} > 100000)", k));
+                }
                 let mut elems = Vec::with_capacity(*k);
                 for _ in 0..*k {
                     elems.push(stack.pop().ok_or("stack underflow")?);
@@ -413,7 +498,7 @@ fn exec_fn(
                 stack.push(Value::List(elems));
             }
             Op::IndexGet => {
-                let idx = stack.pop().ok_or("stack underflow")?.as_num()? as isize;
+                let idx = stack.pop().ok_or("stack underflow")?.as_i128()?;
                 let list = stack.pop().ok_or("stack underflow")?;
                 match list {
                     Value::List(vs) => {
@@ -427,7 +512,7 @@ fn exec_fn(
             }
             Op::IndexSet(slot) => {
                 let val = stack.pop().ok_or("stack underflow")?;
-                let idx = stack.pop().ok_or("stack underflow")?.as_num()? as isize;
+                let idx = stack.pop().ok_or("stack underflow")?.as_i128()?;
                 match &mut locals[*slot] {
                     Value::List(vs) => {
                         if idx < 0 || idx as usize >= vs.len() {
@@ -439,8 +524,14 @@ fn exec_fn(
                 }
             }
             Op::Neg => {
-                let v = stack.pop().ok_or("stack underflow")?.as_num()?;
-                stack.push(Value::Num(-v));
+                let v = stack.pop().ok_or("stack underflow")?;
+                match v {
+                    Value::Int(i) => {
+                        let ni = i.checked_neg().ok_or("integer negation overflow")?;
+                        stack.push(Value::Int(ni));
+                    }
+                    other => stack.push(Value::Num(-other.as_num()?)),
+                }
             }
             Op::Not => {
                 let v = stack.pop().ok_or("stack underflow")?.as_bool()?;
@@ -451,37 +542,109 @@ fn exec_fn(
                 let lhs = stack.pop().ok_or("stack underflow")?;
                 let res = match bop {
                     BinOp::Add => match (&lhs, &rhs) {
-                        (Value::Str(a), b) => Value::Str(format!("{}{}", a, b)),
-                        (a, Value::Str(b)) => Value::Str(format!("{}{}", a, b)),
+                        (Value::Str(a), Value::Str(b)) => {
+                            if a.len().saturating_add(b.len()) > 16 * 1024 * 1024 {
+                                return Err("VM string memory limit exceeded (16 MB)".into());
+                            }
+                            Value::Str(format!("{}{}", a, b))
+                        }
+                        (Value::Str(a), b) => {
+                            let bs = format!("{}", b);
+                            if a.len().saturating_add(bs.len()) > 16 * 1024 * 1024 {
+                                return Err("VM string memory limit exceeded (16 MB)".into());
+                            }
+                            Value::Str(format!("{}{}", a, bs))
+                        }
+                        (a, Value::Str(b)) => {
+                            let as_ = format!("{}", a);
+                            if as_.len().saturating_add(b.len()) > 16 * 1024 * 1024 {
+                                return Err("VM string memory limit exceeded (16 MB)".into());
+                            }
+                            Value::Str(format!("{}{}", as_, b))
+                        }
+                        (Value::Int(a), Value::Int(b)) => {
+                            Value::Int(a.checked_add(*b).ok_or("integer addition overflow (i64)")?)
+                        }
                         _ => Value::Num(lhs.as_num()? + rhs.as_num()?),
                     },
-                    BinOp::Sub => Value::Num(lhs.as_num()? - rhs.as_num()?),
-                    BinOp::Mul => Value::Num(lhs.as_num()? * rhs.as_num()?),
-                    BinOp::Div => {
-                        let d = rhs.as_num()?;
-                        if d == 0.0 { return Err("runtime division by zero".into()); }
-                        Value::Num(lhs.as_num()? / d)
-                    }
-                    BinOp::Mod => {
-                        let d = rhs.as_num()?;
-                        if d == 0.0 { return Err("runtime modulo by zero".into()); }
-                        Value::Num(lhs.as_num()? % d)
-                    }
-                    BinOp::Pow => Value::Num(lhs.as_num()?.powf(rhs.as_num()?)),
+                    BinOp::Sub => match (&lhs, &rhs) {
+                        (Value::Int(a), Value::Int(b)) => {
+                            Value::Int(a.checked_sub(*b).ok_or("integer subtraction overflow (i64)")?)
+                        }
+                        _ => Value::Num(lhs.as_num()? - rhs.as_num()?),
+                    },
+                    BinOp::Mul => match (&lhs, &rhs) {
+                        (Value::Int(a), Value::Int(b)) => {
+                            Value::Int(a.checked_mul(*b).ok_or("integer multiplication overflow (i64)")?)
+                        }
+                        _ => Value::Num(lhs.as_num()? * rhs.as_num()?),
+                    },
+                    BinOp::Div => match (&lhs, &rhs) {
+                        (Value::Int(_), Value::Int(0)) => return Err("runtime division by zero".into()),
+                        (Value::Int(a), Value::Int(b)) => {
+                            Value::Int(a.checked_div(*b).ok_or("integer division overflow (i64)")?)
+                        }
+                        _ => {
+                            let d = rhs.as_num()?;
+                            if d == 0.0 { return Err("runtime division by zero".into()); }
+                            Value::Num(lhs.as_num()? / d)
+                        }
+                    },
+                    BinOp::Mod => match (&lhs, &rhs) {
+                        (Value::Int(_), Value::Int(0)) => return Err("runtime modulo by zero".into()),
+                        (Value::Int(a), Value::Int(b)) => {
+                            Value::Int(a.checked_rem(*b).ok_or("integer modulo overflow (i64)")?)
+                        }
+                        _ => {
+                            let d = rhs.as_num()?;
+                            if d == 0.0 { return Err("runtime modulo by zero".into()); }
+                            Value::Num(lhs.as_num()? % d)
+                        }
+                    },
+                    BinOp::Pow => match (&lhs, &rhs) {
+                        (Value::Int(a), Value::Int(b)) if *b >= 0 && *b <= 63 => {
+                            Value::Int(a.checked_pow(*b as u32).ok_or("integer pow overflow (i64)")?)
+                        }
+                        _ => Value::Num(lhs.as_num()?.powf(rhs.as_num()?)),
+                    },
                     BinOp::Eq => match (&lhs, &rhs) {
                         (Value::Str(a), Value::Str(b)) => Value::Bool(a == b),
                         (Value::Bool(a), Value::Bool(b)) => Value::Bool(a == b),
-                        _ => Value::Bool((lhs.as_num()? - rhs.as_num()?).abs() < 1e-12),
+                        (Value::Int(a), Value::Int(b)) => Value::Bool(a == b),
+                        (Value::BigInt(a), Value::BigInt(b)) => Value::Bool(a == b),
+                        (Value::Int(a), Value::BigInt(b)) => Value::Bool(*a >= 0 && (*a as u128) == *b),
+                        (Value::BigInt(a), Value::Int(b)) => Value::Bool(*b >= 0 && *a == (*b as u128)),
+                        _ => Value::Bool(lhs.as_num()? == rhs.as_num()?),
                     },
                     BinOp::Ne => match (&lhs, &rhs) {
                         (Value::Str(a), Value::Str(b)) => Value::Bool(a != b),
                         (Value::Bool(a), Value::Bool(b)) => Value::Bool(a != b),
-                        _ => Value::Bool((lhs.as_num()? - rhs.as_num()?).abs() >= 1e-12),
+                        (Value::Int(a), Value::Int(b)) => Value::Bool(a != b),
+                        (Value::BigInt(a), Value::BigInt(b)) => Value::Bool(a != b),
+                        (Value::Int(a), Value::BigInt(b)) => Value::Bool(*a < 0 || (*a as u128) != *b),
+                        (Value::BigInt(a), Value::Int(b)) => Value::Bool(*b < 0 || *a != (*b as u128)),
+                        _ => Value::Bool(lhs.as_num()? != rhs.as_num()?),
                     },
-                    BinOp::Lt => Value::Bool(lhs.as_num()? < rhs.as_num()?),
-                    BinOp::Le => Value::Bool(lhs.as_num()? <= rhs.as_num()?),
-                    BinOp::Gt => Value::Bool(lhs.as_num()? > rhs.as_num()?),
-                    BinOp::Ge => Value::Bool(lhs.as_num()? >= rhs.as_num()?),
+                    BinOp::Lt => match (&lhs, &rhs) {
+                        (Value::Int(a), Value::Int(b)) => Value::Bool(a < b),
+                        (Value::BigInt(a), Value::BigInt(b)) => Value::Bool(a < b),
+                        _ => Value::Bool(lhs.as_num()? < rhs.as_num()?),
+                    },
+                    BinOp::Le => match (&lhs, &rhs) {
+                        (Value::Int(a), Value::Int(b)) => Value::Bool(a <= b),
+                        (Value::BigInt(a), Value::BigInt(b)) => Value::Bool(a <= b),
+                        _ => Value::Bool(lhs.as_num()? <= rhs.as_num()?),
+                    },
+                    BinOp::Gt => match (&lhs, &rhs) {
+                        (Value::Int(a), Value::Int(b)) => Value::Bool(a > b),
+                        (Value::BigInt(a), Value::BigInt(b)) => Value::Bool(a > b),
+                        _ => Value::Bool(lhs.as_num()? > rhs.as_num()?),
+                    },
+                    BinOp::Ge => match (&lhs, &rhs) {
+                        (Value::Int(a), Value::Int(b)) => Value::Bool(a >= b),
+                        (Value::BigInt(a), Value::BigInt(b)) => Value::Bool(a >= b),
+                        _ => Value::Bool(lhs.as_num()? >= rhs.as_num()?),
+                    },
                     BinOp::And => Value::Bool(lhs.as_bool()? && rhs.as_bool()?),
                     BinOp::Or => Value::Bool(lhs.as_bool()? || rhs.as_bool()?),
                     BinOp::Implies => Value::Bool(!lhs.as_bool()? || rhs.as_bool()?),
@@ -505,7 +668,7 @@ fn exec_fn(
                     if call_args.len() != target.params.len() {
                         return Err(format!("'{}' expects {} args, got {}", name, target.params.len(), call_args.len()));
                     }
-                    let rv = exec_fn(target, &call_args, fns, globals, outputs, steps, depth + 1)?;
+                    let rv = exec_fn(target, &call_args, fns, globals, outputs, steps, max_steps, depth + 1)?;
                     stack.push(rv);
                 } else {
                     let rv = call_builtin(name, &call_args, outputs)?;
@@ -573,59 +736,75 @@ fn call_builtin(name: &str, args: &[Value], outputs: &mut Vec<String>) -> Result
         }
         "pow" => Ok(Value::Num(args[0].as_num()?.powf(args[1].as_num()?))),
         "len" => match &args[0] {
-            Value::List(vs) => Ok(Value::Num(vs.len() as f64)),
-            Value::Str(s) => Ok(Value::Num(s.chars().count() as f64)),
+            Value::List(vs) => Ok(Value::Int(vs.len() as i64)),
+            Value::Str(s) => Ok(Value::Int(s.chars().count() as i64)),
             _ => Err("len expects list or string".into()),
         },
-        // ── Native Mathematics & Logic Engine builtins (v0.4.0) ──
+        // ── Native Mathematics & Logic Engine builtins (exact integers!) ──
         "is_prime" => {
-            let n = args[0].as_num()?;
-            if n < 0.0 { return Ok(Value::Bool(false)); }
-            Ok(Value::Bool(crate::math::foundational::is_prime(n.round() as u64)))
+            if args.is_empty() { return Err("is_prime expects 1 arg".into()); }
+            if let Ok(v) = args[0].as_i128() {
+                if v < 0 { return Ok(Value::Bool(false)); }
+                let u = u64::try_from(v).map_err(|_| "is_prime argument exceeds u64".to_string())?;
+                Ok(Value::Bool(crate::math::foundational::is_prime(u)))
+            } else {
+                Err("is_prime expects an exact integer".into())
+            }
         }
         "gcd" => {
-            let a = args[0].as_num()?.round() as i128;
-            let b = args[1].as_num()?.round() as i128;
-            Ok(Value::Num(crate::math::foundational::gcd_i128(a, b) as f64))
+            if args.len() != 2 { return Err("gcd expects 2 args".into()); }
+            let a = args[0].as_i128()?;
+            let b = args[1].as_i128()?;
+            let g = crate::math::foundational::gcd_i128(a, b);
+            Ok(i64::try_from(g).map(Value::Int).unwrap_or(Value::BigInt(g as u128)))
         }
         "lcm" => {
-            let a = args[0].as_num()?.round() as i128;
-            let b = args[1].as_num()?.round() as i128;
+            if args.len() != 2 { return Err("lcm expects 2 args".into()); }
+            let a = args[0].as_i128()?;
+            let b = args[1].as_i128()?;
             let r = crate::math::foundational::lcm_i128(a, b).map_err(|e| e.to_string())?;
-            Ok(Value::Num(r as f64))
+            Ok(i64::try_from(r).map(Value::Int).unwrap_or(Value::BigInt(r as u128)))
         }
         "mod_pow" => {
-            let base = args[0].as_num()?.round() as u64;
-            let exp = args[1].as_num()?.round() as u64;
-            let m = args[2].as_num()?.round() as u64;
+            if args.len() != 3 { return Err("mod_pow expects 3 args".into()); }
+            let base = args[0].as_u64()?;
+            let exp = args[1].as_u64()?;
+            let m = args[2].as_u64()?;
             if m == 0 { return Err("mod_pow modulus must be > 0".into()); }
-            Ok(Value::Num(crate::math::foundational::mod_pow(base, exp, m) as f64))
+            let r = crate::math::foundational::mod_pow(base, exp, m);
+            Ok(i64::try_from(r).map(Value::Int).unwrap_or(Value::BigInt(r as u128)))
         }
         "totient" => {
-            let n = args[0].as_num()?.round().max(0.0) as u64;
-            Ok(Value::Num(crate::math::foundational::totient(n) as f64))
+            if args.is_empty() { return Err("totient expects 1 arg".into()); }
+            let n = args[0].as_u64()?;
+            let r = crate::math::foundational::totient(n);
+            Ok(i64::try_from(r).map(Value::Int).unwrap_or(Value::BigInt(r as u128)))
         }
         "ncr" => {
-            let n = args[0].as_num()?.round().max(0.0) as u64;
-            let r = args[1].as_num()?.round().max(0.0) as u64;
+            if args.len() != 2 { return Err("ncr expects 2 args".into()); }
+            let n = args[0].as_u64()?;
+            let r = args[1].as_u64()?;
             let v = crate::math::discrete_adv::n_choose_r(n, r).map_err(|e| e.to_string())?;
-            Ok(Value::Num(v as f64))
+            Ok(i64::try_from(v).map(Value::Int).unwrap_or(Value::BigInt(v)))
         }
         "npr" => {
-            let n = args[0].as_num()?.round().max(0.0) as u64;
-            let r = args[1].as_num()?.round().max(0.0) as u64;
+            if args.len() != 2 { return Err("npr expects 2 args".into()); }
+            let n = args[0].as_u64()?;
+            let r = args[1].as_u64()?;
             let v = crate::math::discrete_adv::n_perm_r(n, r).map_err(|e| e.to_string())?;
-            Ok(Value::Num(v as f64))
+            Ok(i64::try_from(v).map(Value::Int).unwrap_or(Value::BigInt(v)))
         }
         "catalan" => {
-            let n = args[0].as_num()?.round().max(0.0) as u64;
+            if args.is_empty() { return Err("catalan expects 1 arg".into()); }
+            let n = args[0].as_u64()?;
             let v = crate::math::discrete_adv::catalan(n).map_err(|e| e.to_string())?;
-            Ok(Value::Num(v as f64))
+            Ok(i64::try_from(v).map(Value::Int).unwrap_or(Value::BigInt(v)))
         }
         "fib_exact" => {
-            let n = args[0].as_num()?.round().max(0.0) as u32;
+            if args.is_empty() { return Err("fib_exact expects 1 arg".into()); }
+            let n = u32::try_from(args[0].as_u64()?).map_err(|_| "fib_exact n too large".to_string())?;
             let v = crate::math::foundational::fib_u128(n).map_err(|e| e.to_string())?;
-            Ok(Value::Num(v as f64))
+            Ok(i64::try_from(v).map(Value::Int).unwrap_or(Value::BigInt(v)))
         }
         "normal_cdf" => {
             let x = args[0].as_num()?;

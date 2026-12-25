@@ -3,9 +3,10 @@
 `aleph mcp` implements the **Model Context Protocol (MCP)** over stdio using newline-delimited JSON-RPC 2.0 (supporting protocol versions `2024-11-05` and `2025-03-26`) with **zero external dependencies**.
 
 ## Exposed Capabilities
-- **12 Tools** (`tools/list`, `tools/call`): `aleph_check`, `aleph_prove`, `aleph_run`, `aleph_distill`, `aleph_ir`, `aleph_pack`, `aleph_unpack`, `aleph_math`, `aleph_logic`, `aleph_cad_inspect`, `aleph_build`, `aleph_audit`.
+- **12 Tools** (`tools/list`, `tools/call`): `aleph_check`, `aleph_prove`, `aleph_run`, `aleph_distill`, `aleph_ir`, `aleph_pack`, `aleph_unpack`, `aleph_math`, `aleph_logic`, `aleph_cad_inspect`, `aleph_build` (sandboxed inside `ALEPH_BUILD_ROOT`, `overwrite: false` by default), `aleph_audit`.
 - **3 Resources** (`resources/list`, `resources/read`): `aleph://spec/language`, `aleph://spec/ir1`, `aleph://audit`.
 - **2 Prompts** (`prompts/list`, `prompts/get`): `aleph_write_verified`, `aleph_cad_design`.
+- **Hardening (`v0.6.0`):** `catch_unwind` crash isolation, JSON-RPC 2.0 batch & notification-with-id compliance, `MAX_JSON_DEPTH = 256`, `MAX_PARSE_DEPTH = 64`, overflow number rejection.
 
 ## Example JSON-RPC Session
 ```bash
@@ -18,8 +19,8 @@ printf '%s\n' \
 
 ## Non-MCP Agents (OpenAI, Anthropic, Gemini, HTTP/OpenAPI)
 - Use pre-generated schemas in [../plugin/schemas/](../plugin/schemas/) (`openai_tools.json`, `anthropic_tools.json`, `gemini_tools.json`, `openapi.json`).
-- Start the zero-dependency REST/OpenAPI 3.1 server:
+- Start the zero-dependency REST/OpenAPI 3.1 server (prints a CSPRNG Bearer token to `stderr`, validates `Host`, `Origin`, and `Content-Type: application/json`):
   ```bash
   python3 plugin/adapters/aleph_plugin.py serve --port 8765
   ```
-- Inspect live schema at `http://127.0.0.1:8765/openapi.json` and call tools via `POST /tools/<tool_name>`.
+- Inspect live schema at `http://127.0.0.1:8765/openapi.json` (with `Authorization: Bearer <token>`) and call tools via `POST /tools/<tool_name>`. Pass `--token` / `ALEPH_HTTP_TOKEN` to pin a token, or `--allow-unauthenticated` only on trusted isolated hosts.

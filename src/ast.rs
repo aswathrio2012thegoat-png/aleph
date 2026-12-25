@@ -33,6 +33,7 @@ pub struct Param {
 pub struct TypeExpr {
     pub kind: TypeKind,
     pub unit: Option<Unit>,
+    pub unit_scale: Option<f64>,
     pub refine: Option<Refine>,
     pub owned: bool,
     pub span: Span,

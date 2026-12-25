@@ -1,5 +1,5 @@
 use crate::ast::*;
-use crate::domains::{get_prop_num, get_prop_str, html_escape};
+use crate::domains::{get_prop_num, get_prop_str, html_escape, sanitize_css_color};
 use crate::types::VerificationReport;
 
 /// Compile a `game` domain declaration into a single playable zero-dependency HTML5 Canvas game.
@@ -7,8 +7,10 @@ pub fn build_game_html(d: &DomainDecl, report: &VerificationReport) -> String {
     let width = get_prop_num(&d.entries, "width").unwrap_or(720.0).clamp(320.0, 1280.0) as u32;
     let height = get_prop_num(&d.entries, "height").unwrap_or(440.0).clamp(240.0, 800.0) as u32;
     let speed = get_prop_num(&d.entries, "speed").unwrap_or(280.0).clamp(80.0, 800.0);
-    let accent = get_prop_str(&d.entries, "accent").unwrap_or_else(|| "#38bdf8".into());
-    let bg = get_prop_str(&d.entries, "bg").unwrap_or_else(|| "#050914".into());
+    let accent_raw = get_prop_str(&d.entries, "accent").unwrap_or_else(|| "#38bdf8".into());
+    let bg_raw = get_prop_str(&d.entries, "bg").unwrap_or_else(|| "#050914".into());
+    let accent = sanitize_css_color(&accent_raw, "#38bdf8");
+    let bg = sanitize_css_color(&bg_raw, "#050914");
     let hazards = get_prop_num(&d.entries, "hazards").unwrap_or(6.0).clamp(1.0, 30.0) as u32;
     let lives = get_prop_num(&d.entries, "lives").unwrap_or(3.0).clamp(1.0, 9.0) as u32;
     let subtitle = get_prop_str(&d.entries, "goal").unwrap_or_else(|| "Collect energy orbs · Dodge crimson shards".into());

@@ -20,14 +20,37 @@ mod vm;
 mod tests;
 #[cfg(test)]
 mod tests_engine;
+#[cfg(test)]
+mod tests_adversarial;
 
 use ast::{DomainKind, Item};
 use printer::{estimate_tokens, format_program, pack_ai, unpack_ai};
 use prover::ProofStatus;
 use std::env;
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process;
+
+fn out_str(s: &str) {
+    let stdout = io::stdout();
+    let mut lock = stdout.lock();
+    if let Err(e) = lock.write_all(s.as_bytes()).and_then(|_| lock.flush()) {
+        if e.kind() == io::ErrorKind::BrokenPipe {
+            process::exit(0);
+        }
+    }
+}
+
+fn out_line(s: &str) {
+    let stdout = io::stdout();
+    let mut lock = stdout.lock();
+    if let Err(e) = lock.write_all(s.as_bytes()).and_then(|_| lock.write_all(b"\n")).and_then(|_| lock.flush()) {
+        if e.kind() == io::ErrorKind::BrokenPipe {
+            process::exit(0);
+        }
+    }
+}
 
 fn main() {
     let args: Vec<String> = env::args().collect();
@@ -36,6 +59,7 @@ fn main() {
         process::exit(0);
     }
 
+    let allow_unproved = args.iter().any(|a| a == "--allow-unproved");
     let cmd = args[1].as_str();
     let res = match cmd {
         "info" | "version" | "--version" | "-v" => cmd_info(),
@@ -45,8 +69,8 @@ fn main() {
             Ok(())
         }
         "mcp" => cmd_mcp(&args[2..]),
-        "check" => require_file(&args, 2).and_then(|f| cmd_check(&f, false)),
-        "prove" => require_file(&args, 2).and_then(|f| cmd_check(&f, true)),
+        "check" => require_file(&args, 2).and_then(|f| cmd_check(&f, false, allow_unproved)),
+        "prove" => require_file(&args, 2).and_then(|f| cmd_check(&f, true, allow_unproved)),
         "ir" => require_file(&args, 2).and_then(|f| cmd_ir(&f, find_opt(&args, "-o").as_deref())),
         "math" => cmd_math(&args[2..]),
         "logic" => cmd_logic(&args[2..]),
@@ -77,54 +101,54 @@ fn main() {
     };
 
     if let Err(e) = res {
-        eprintln!("error: {}", e);
+        let _ = writeln!(io::stderr(), "error: {}", e);
         process::exit(1);
     }
 }
 
 fn print_usage() {
-    println!(
-        "Aleph v0.5.0 — AI-Native Computational Language & Universal AI-Agent Plugin
+    out_line(
+        "Aleph v0.6.0 — AI-Native Computational Language & Universal AI-Agent Plugin
 Usage:
   aleph mcp   [--tools-json]         Start MCP stdio JSON-RPC 2.0 server (for AI agents)
-  aleph check <file.al>              Type-check, unit-check, and verify proofs
-  aleph prove <file.al>              Print detailed formal proof certificates
+  aleph check <file.al> [--allow-unproved]  Type-check, unit-check, and verify proofs
+  aleph prove <file.al> [--allow-unproved]  Print detailed formal proof certificates
   aleph ir    <file.al> [-o out.ir]  Emit validated compact IR1 & dep/SAT analysis
   aleph math  <op> [args...]         Run Math Engine (prime, factor, gcd, lcm, fib, ncr,
                                      modpow, totient, det2, fft, sha256, entropy, normal_cdf)
   aleph logic <op> <formula>         Run Logic Engine (sat, taut, unsat, models, cnf)
-  aleph inspect <file.al>            Sculta CAD mesh inspection (WT/NM/B/genus/bed)
+  aleph inspect <file.al>            Sculta CAD mesh inspection (WT/FLIP/NM/B/genus/bed)
   aleph run   <file.al>              Verify and execute on the Aleph bytecode VM
   aleph distill <file.al> [-o out]   Analyze necessity & prune unneeded code
   aleph build <file.al> [-o dir]     Compile app/web/game/mesh(CAD)/video targets
-  aleph pack  <file.al> [-o out.alc] Encode to compact AI wire format (.alc)
+  aleph pack  <file.al> [-o out.alc] Encode to compact AI wire format (.alc, AST-lossless)
   aleph unpack <file.alc> [-o out]   Decode .alc back into formatted human .al
   aleph fmt   <file.al>              Format source canonically
   aleph audit                        Audit binary size (<10 MB core target) & modules
-  aleph info                         Show toolchain footprint & capabilities"
+  aleph info                         Show toolchain footprint & capabilities",
     );
 }
 
 fn cmd_info() -> Result<(), String> {
     let exe = env::current_exe().ok();
-    let size_kb = exe
-        .and_then(|p| fs::metadata(p).ok())
-        .map(|m| m.len() as f64 / 1024.0)
-        .unwrap_or(0.0);
-    println!("Aleph v0.5.0 (Math + Logic + IR1 + Sculta-Pipe CAD + Universal MCP Plugin)");
-    println!("  Binary size   : {:.1} KB ({:.2} MB) / 10.00 MB core target — zero external deps", size_kb, size_kb / 1024.0);
-    println!("  MCP server    : `aleph mcp` (stdio JSON-RPC 2.0, 12 tools, 3 resources, 2 prompts)");
-    println!("  Math Engine   : {} modules (foundational, algebra, geometry, calculus, prob_stats, discrete_adv, applied)", math::engine_domains().len());
-    println!("  Logic Engine  : {} modules (propositional/DPLL, fol/Horn/CSP/STLC, temporal_modal LTL/Kripke, DPLL(T) bridge)", logic::engine_domains().len());
-    println!("  Shared IR     : {} deterministic S-expression codec + folding + SCC/topo + SAT spec checks", ir::IR_VERSION);
-    println!("  Prover engines: SymbolicAlgebra, PolynomialIdentity, SumOfSquares, RadicalSOS,");
-    println!("                  Interval, FourierMotzkin, IntervalBnB, Totality, Linearity, UnitGroup");
-    println!("  Pruner passes : PDG backward slice, prover branch/guard subsumption, copy prop,");
-    println!("                  algebraic/trig no-op folding, pure CSE dedup, forwarder collapse");
-    println!("  Built-in kits : app/web (.html), game (.html Canvas),");
-    println!("                  mesh/CAD Sculta-Pipe (.obj/.stl/.3mf/.step/.svg/.html + WT/NM/B/g),");
-    println!("                  video (.gif LZW/.wav PCM/.html NLE studio), CLI bytecode VM");
-    println!("  AI codec      : lossless bijective .al <-> .alc (@ALC1) + @IR1");
+    let bytes = exe.and_then(|p| fs::metadata(p).ok()).map(|m| m.len()).unwrap_or(0);
+    let kib = bytes as f64 / 1024.0;
+    let mib = bytes as f64 / (1024.0 * 1024.0);
+    let mb_dec = bytes as f64 / 1_000_000.0;
+    out_line(&format!("Aleph v{} (Math + Logic + IR1 + Sculta-Pipe CAD + Universal MCP Plugin)", mcp::SERVER_VERSION));
+    out_line(&format!("  Binary size   : {} bytes ({:.1} KiB / {:.3} MiB / {:.3} MB decimal) / 10.00 MB core target — zero external deps", bytes, kib, mib, mb_dec));
+    out_line("  MCP server    : `aleph mcp` (stdio JSON-RPC 2.0, 12 tools, 3 resources, 2 prompts)");
+    out_line(&format!("  Math Engine   : {} modules (foundational, algebra, geometry, calculus, prob_stats, discrete_adv, applied)", math::engine_domains().len()));
+    out_line(&format!("  Logic Engine  : {} modules (propositional/DPLL, fol/Horn/CSP/STLC, temporal_modal LTL/Kripke, DPLL(T) bridge)", logic::engine_domains().len()));
+    out_line(&format!("  Shared IR     : {} deterministic S-expression codec + folding + SCC/topo + SAT spec checks", ir::IR_VERSION));
+    out_line("  Prover engines: SymbolicAlgebra, PolynomialIdentity, SumOfSquares, RadicalSOS,");
+    out_line("                  Interval (outward-rounded), FourierMotzkin (exact), IntervalBnB, Totality, Linearity, UnitGroup");
+    out_line("  Pruner passes : PDG backward slice, prover branch/guard subsumption, mutation-safe copy prop,");
+    out_line("                  algebraic/trig no-op folding, pure CSE dedup, forwarder collapse");
+    out_line("  Built-in kits : app/web (.html), game (.html Canvas),");
+    out_line("                  mesh/CAD Sculta-Pipe (.obj/.stl/.3mf/.step/.svg/.html + WT/FLIP/NM/B/g),");
+    out_line("                  video (.gif LZW/.wav PCM/.html NLE studio), CLI bytecode VM (checked i64 + BigInt)");
+    out_line("  AI codec      : AST-lossless .al <-> .alc (@ALC1; comments dropped) + @IR1");
     Ok(())
 }
 
@@ -144,7 +168,7 @@ fn read_parse(path: &str) -> Result<(String, ast::Program), String> {
 
 fn print_report(report: &types::VerificationReport, verbose: bool) {
     for d in &report.diagnostics {
-        eprintln!("{}", d);
+        let _ = writeln!(io::stderr(), "{}", d);
     }
     if verbose {
         for p in &report.proofs {
@@ -153,36 +177,43 @@ fn print_report(report: &types::VerificationReport, verbose: bool) {
                 ProofStatus::Refuted => "REFUTED ",
                 ProofStatus::Unproved => "UNPROVED",
             };
-            println!(
+            out_line(&format!(
                 "  [{}] {:<26} ({:<18}) {} — {}",
                 tag, p.label, p.method, p.span, p.detail
-            );
+            ));
         }
     } else {
         for p in &report.proofs {
-            if p.status == ProofStatus::Refuted {
-                eprintln!(
-                    "  [REFUTED ] {} ({}) {} — {}",
-                    p.label, p.method, p.span, p.detail
+            if p.status == ProofStatus::Refuted || p.status == ProofStatus::Unproved {
+                let tag = if p.status == ProofStatus::Refuted { "REFUTED " } else { "UNPROVED" };
+                let _ = writeln!(
+                    io::stderr(),
+                    "  [{}] {} ({}) {} — {}",
+                    tag, p.label, p.method, p.span, p.detail
                 );
             }
         }
     }
-    println!(
+    out_line(&format!(
         "Verification summary: {} proved, {} refuted, {} unproved, {} diagnostics",
         report.proved_count(),
         report.refuted_count(),
         report.unproved_count(),
         report.diagnostics.len()
-    );
+    ));
 }
 
-fn cmd_check(path: &str, verbose: bool) -> Result<(), String> {
+fn cmd_check(path: &str, verbose: bool, allow_unproved: bool) -> Result<(), String> {
     let (_, prog) = read_parse(path)?;
     let report = types::verify_program(&prog);
     print_report(&report, verbose);
     if report.has_errors() {
         Err("verification failed (errors or refuted proofs found)".into())
+    } else if !allow_unproved && report.unproved_count() > 0 {
+        Err(format!(
+            "verification incomplete: {} unproved obligation(s) (pass --allow-unproved to exit 0)",
+            report.unproved_count()
+        ))
     } else {
         Ok(())
     }
@@ -197,12 +228,12 @@ fn cmd_run(path: &str) -> Result<(), String> {
     }
     let res = vm::run_program(&prog)?;
     for line in &res.outputs {
-        println!("{}", line);
+        out_line(line);
     }
     if !matches!(res.value, vm::Value::Void) && res.outputs.is_empty() {
-        println!("{}", res.value);
+        out_line(&format!("{}", res.value));
     }
-    println!("VM finished in {} instructions.", res.instructions_executed);
+    out_line(&format!("VM finished in {} instructions.", res.instructions_executed));
     Ok(())
 }
 
@@ -213,15 +244,15 @@ fn cmd_distill(path: &str, out_path: Option<&str>) -> Result<(), String> {
     let after_src = format_program(&distill.distilled);
     let post_report = types::verify_program(&distill.distilled);
 
-    println!("=== Aleph Semantic Necessity Report: {} ===", path);
+    out_line(&format!("=== Aleph Semantic Necessity Report: {} ===", path));
     if distill.findings.is_empty() {
-        println!("  Every line is semantically essential (0 redundancies found).");
+        out_line("  Every line is semantically essential (0 redundancies found).");
     } else {
         for f in &distill.findings {
-            println!("  [{:<11}] {:<5} {:<28} -> {}", f.kind.label(), f.span, f.subject, f.reason);
+            out_line(&format!("  [{:<11}] {:<5} {:<28} -> {}", f.kind.label(), f.span, f.subject, f.reason));
         }
     }
-    println!(
+    out_line(&format!(
         "\nCompression Summary:\n  Lines : {} -> {} ({:.1}% saved)\n  Bytes : {} -> {}\n  Tokens: {} -> {} ({:.1}% saved, est. BPE)\n  Proofs: {} proved before -> {} proved after (refuted: {})",
         distill.lines_before,
         distill.lines_after,
@@ -234,7 +265,7 @@ fn cmd_distill(path: &str, out_path: Option<&str>) -> Result<(), String> {
         pre_report.proved_count(),
         post_report.proved_count(),
         post_report.refuted_count(),
-    );
+    ));
 
     if let Some(op) = out_path {
         if let Some(parent) = Path::new(op).parent() {
@@ -243,9 +274,9 @@ fn cmd_distill(path: &str, out_path: Option<&str>) -> Result<(), String> {
             }
         }
         fs::write(op, &after_src).map_err(|e| format!("failed to write '{}': {}", op, e))?;
-        println!("\nWrote distilled program to {}", op);
+        out_line(&format!("\nWrote distilled program to {}", op));
     } else {
-        println!("\n--- Distilled Output ---\n{}", after_src);
+        out_line(&format!("\n--- Distilled Output ---\n{}", after_src));
     }
     Ok(())
 }
@@ -258,23 +289,23 @@ fn cmd_inspect(path: &str) -> Result<(), String> {
             if d.kind == DomainKind::Mesh {
                 let mesh = domains::mesh3d::build_mesh(d);
                 let mr = mesh.inspect();
-                println!("Inspect [mesh] \"{}\":", mesh.name);
-                println!("  {}", mr.summary_line());
-                println!(
+                out_line(&format!("Inspect [mesh] \"{}\":", mesh.name));
+                out_line(&format!("  {}", mr.summary_line()));
+                out_line(&format!(
                     "  BBox: ({:.2}, {:.2}, {:.2}) .. ({:.2}, {:.2}, {:.2}) {}",
                     mr.bbox_min.x, mr.bbox_min.z, mr.bbox_min.y,
                     mr.bbox_max.x, mr.bbox_max.z, mr.bbox_max.y,
                     mr.units
-                );
-                if mesh.strict && (!mr.watertight || !mr.bed_fit) {
-                    return Err(format!("strict CAD check failed for '{}'", mesh.name));
+                ));
+                if mesh.strict && (!mr.watertight || !mr.consistent_winding || !mr.bed_fit || !mr.warnings.is_empty()) {
+                    return Err(format!("strict CAD check failed for '{}': {}", mesh.name, mr.summary_line()));
                 }
                 found += 1;
             }
         }
     }
     if found == 0 {
-        println!("No `mesh` blocks found in '{}'.", path);
+        out_line(&format!("No `mesh` blocks found in '{}'.", path));
     }
     Ok(())
 }
@@ -293,34 +324,46 @@ fn cmd_build(path: &str, out_dir: Option<&str>) -> Result<(), String> {
     };
     fs::create_dir_all(&base_dir).map_err(|e| format!("mkdir '{}': {}", base_dir.display(), e))?;
 
+    let all_fns: Vec<ast::FnDecl> = prog
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            Item::Fn(f) => Some(f.clone()),
+            _ => None,
+        })
+        .collect();
+
     let mut built = 0usize;
     for item in &prog.items {
         if let Item::Domain(d) = item {
             let slug = slugify(&d.name);
             match d.kind {
                 DomainKind::App | DomainKind::Web => {
-                    let html = domains::web::build_web_html(d, &report);
+                    let html = domains::web::build_web_html_with_fns(d, &report, &all_fns);
                     let out = base_dir.join(format!("{}.html", slug));
                     fs::write(&out, &html).map_err(|e| e.to_string())?;
-                    println!("Built [{}] {} ({:.1} KB)", d.kind.as_str(), out.display(), html.len() as f64 / 1024.0);
+                    out_line(&format!("Built [{}] {} ({:.1} KB)", d.kind.as_str(), out.display(), html.len() as f64 / 1024.0));
                     built += 1;
                 }
                 DomainKind::Game => {
                     let html = domains::game::build_game_html(d, &report);
                     let out = base_dir.join(format!("{}.html", slug));
                     fs::write(&out, &html).map_err(|e| e.to_string())?;
-                    println!("Built [game] {} ({:.1} KB)", out.display(), html.len() as f64 / 1024.0);
+                    out_line(&format!("Built [game] {} ({:.1} KB)", out.display(), html.len() as f64 / 1024.0));
                     built += 1;
                 }
                 DomainKind::Mesh => {
                     let mesh = domains::mesh3d::build_mesh(d);
                     let mr = mesh.inspect();
-                    println!("  CAD inspect: {}", mr.summary_line());
-                    if mesh.strict && (!mr.watertight || !mr.bed_fit) {
+                    out_line(&format!("  CAD inspect: {}", mr.summary_line()));
+                    if mesh.strict && (!mr.watertight || !mr.consistent_winding || !mr.bed_fit || !mr.warnings.is_empty()) {
                         return Err(format!(
-                            "strict CAD mode rejected mesh '{}' (WT={}, NM={}, B={}, bed_fit={})",
-                            mesh.name, mr.watertight, mr.non_manifold_edges, mr.boundary_edges, mr.bed_fit
+                            "strict CAD mode rejected mesh '{}' (WT={}, FLIP={}, NM={}, B={}, bed_fit={})",
+                            mesh.name, mr.watertight, mr.flipped_edges, mr.non_manifold_edges, mr.boundary_edges, mr.bed_fit
                         ));
+                    }
+                    if mr.tris == 0 {
+                        return Err(format!("mesh '{}' produced 0 triangles: {}", mesh.name, mr.summary_line()));
                     }
                     let obj = mesh.to_obj();
                     let stl = mesh.to_stl_binary();
@@ -340,7 +383,7 @@ fn cmd_build(path: &str, out_dir: Option<&str>) -> Result<(), String> {
                     fs::write(&p_step, &step).map_err(|e| e.to_string())?;
                     fs::write(&p_svg, &svg).map_err(|e| e.to_string())?;
                     fs::write(&p_html, &viewer).map_err(|e| e.to_string())?;
-                    println!(
+                    out_line(&format!(
                         "Built [mesh/CAD] {} (.obj {:.0}KB, .stl {:.0}KB, .3mf {:.0}KB, .step {:.0}KB, .svg {:.0}KB, viewer {:.0}KB)",
                         mesh.name,
                         obj.len() as f64 / 1024.0,
@@ -349,7 +392,7 @@ fn cmd_build(path: &str, out_dir: Option<&str>) -> Result<(), String> {
                         step.len() as f64 / 1024.0,
                         svg.len() as f64 / 1024.0,
                         viewer.len() as f64 / 1024.0,
-                    );
+                    ));
                     built += 1;
                 }
                 DomainKind::Video => {
@@ -363,12 +406,12 @@ fn cmd_build(path: &str, out_dir: Option<&str>) -> Result<(), String> {
                     fs::write(&p_gif, &gif).map_err(|e| e.to_string())?;
                     fs::write(&p_wav, &wav).map_err(|e| e.to_string())?;
                     fs::write(&p_html, &studio).map_err(|e| e.to_string())?;
-                    println!(
+                    out_line(&format!(
                         "Built [video] {} ({:.1} KB gif), {} ({:.1} KB wav), {} ({:.1} KB studio)",
                         p_gif.display(), gif.len() as f64 / 1024.0,
                         p_wav.display(), wav.len() as f64 / 1024.0,
                         p_html.display(), studio.len() as f64 / 1024.0
-                    );
+                    ));
                     built += 1;
                 }
             }
@@ -376,7 +419,7 @@ fn cmd_build(path: &str, out_dir: Option<&str>) -> Result<(), String> {
     }
 
     if built == 0 {
-        println!("No domain blocks (app/web/game/mesh/video) found in '{}'. Use `aleph run` for scripts.", path);
+        out_line(&format!("No domain blocks (app/web/game/mesh/video) found in '{}'. Use `aleph run` for scripts.", path));
     }
     Ok(())
 }
@@ -388,13 +431,12 @@ fn cmd_pack(path: &str, out_path: Option<&str>) -> Result<(), String> {
     let b_after = packed.len();
     let t_before = estimate_tokens(&src);
     let t_after = estimate_tokens(&packed);
-    println!(
-        "Packed AI wire format (.alc): {} -> {} bytes ({:.1}% saved), ~{} -> ~{} tokens ({:.1}% saved)",
-        b_before, b_after,
-        100.0 * (b_before.saturating_sub(b_after) as f64) / b_before.max(1) as f64,
-        t_before, t_after,
-        100.0 * (t_before.saturating_sub(t_after) as f64) / t_before.max(1) as f64,
-    );
+    let pct_b = 100.0 * (b_before as f64 - b_after as f64) / b_before.max(1) as f64;
+    let pct_t = 100.0 * (t_before as f64 - t_after as f64) / t_before.max(1) as f64;
+    out_line(&format!(
+        "Packed AI wire format (.alc, AST-lossless; comments dropped): {} -> {} bytes ({:.1}% saved), ~{} -> ~{} tokens ({:.1}% saved)",
+        b_before, b_after, pct_b, t_before, t_after, pct_t,
+    ));
     if let Some(op) = out_path {
         if let Some(parent) = Path::new(op).parent() {
             if !parent.as_os_str().is_empty() {
@@ -402,9 +444,9 @@ fn cmd_pack(path: &str, out_path: Option<&str>) -> Result<(), String> {
             }
         }
         fs::write(op, &packed).map_err(|e| e.to_string())?;
-        println!("Wrote {}", op);
+        out_line(&format!("Wrote {}", op));
     } else {
-        println!("{}", packed);
+        out_line(&packed);
     }
     Ok(())
 }
@@ -420,16 +462,16 @@ fn cmd_unpack(path: &str, out_path: Option<&str>) -> Result<(), String> {
             }
         }
         fs::write(op, &human).map_err(|e| e.to_string())?;
-        println!("Wrote {}", op);
+        out_line(&format!("Wrote {}", op));
     } else {
-        print!("{}", human);
+        out_str(&human);
     }
     Ok(())
 }
 
 fn cmd_fmt(path: &str) -> Result<(), String> {
     let (_, prog) = read_parse(path)?;
-    print!("{}", format_program(&prog));
+    out_str(&format_program(&prog));
     Ok(())
 }
 
@@ -448,11 +490,12 @@ fn cmd_ir(path: &str, out_path: Option<&str>) -> Result<(), String> {
             }
         }
         fs::write(op, &emitted).map_err(|e| e.to_string())?;
-        println!("Wrote {} ({} bytes)", op, emitted.len());
+        out_line(&format!("Wrote {} ({} bytes)", op, emitted.len()));
     } else {
-        print!("{}", emitted);
+        out_str(&emitted);
     }
-    eprintln!(
+    let _ = writeln!(
+        io::stderr(),
         "IR1 summary: {} items | {} folded | {} bytes ({} -> ~{} est. tok) | roundtrip={} | cycles={} | logic_warnings={}",
         report.optimized.items.len(),
         report.folded_nodes,
@@ -464,10 +507,10 @@ fn cmd_ir(path: &str, out_path: Option<&str>) -> Result<(), String> {
         report.logic_warnings.len()
     );
     for w in &report.logic_warnings {
-        eprintln!("  [IR-LOGIC-WARN] {}", w);
+        let _ = writeln!(io::stderr(), "  [IR-LOGIC-WARN] {}", w);
     }
     for cyc in &report.scc_cycles {
-        eprintln!("  [IR-REC-SCC] {:?}", cyc);
+        let _ = writeln!(io::stderr(), "  [IR-REC-SCC] {:?}", cyc);
     }
     if !rt_ok {
         return Err("IR1 round-trip verification failed".into());
@@ -487,7 +530,7 @@ fn parse_f64_arg(args: &[String], i: usize) -> Result<f64, String> {
 
 fn cmd_mcp(args: &[String]) -> Result<(), String> {
     if args.first().map(|s| s.as_str()) == Some("--tools-json") {
-        println!("{}", mcp::tools_list_json().stringify());
+        out_line(&mcp::tools_list_json().stringify());
         return Ok(());
     }
     mcp::run_stdio_server()
@@ -508,7 +551,15 @@ pub(crate) fn exec_math_string(args: &[String]) -> Result<String, String> {
         }
         "gcd" => format!("{}", math::foundational::gcd_i128(parse_i128_arg(args, 1)?, parse_i128_arg(args, 2)?)),
         "lcm" => format!("{}", math::foundational::lcm_i128(parse_i128_arg(args, 1)?, parse_i128_arg(args, 2)?).map_err(|e| e.to_string())?),
-        "modpow" => format!("{}", math::foundational::mod_pow(parse_u64_arg(args, 1)?, parse_u64_arg(args, 2)?, parse_u64_arg(args, 3)?)),
+        "modpow" => {
+            let base = parse_u64_arg(args, 1)?;
+            let exp = parse_u64_arg(args, 2)?;
+            let modulus = parse_u64_arg(args, 3)?;
+            if modulus == 0 {
+                return Err("modpow modulus must be non-zero".into());
+            }
+            format!("{}", math::foundational::mod_pow(base, exp, modulus))
+        }
         "totient" => format!("{}", math::foundational::totient(parse_u64_arg(args, 1)?)),
         "fib" => format!("{}", math::foundational::fib_u128(parse_u64_arg(args, 1)? as u32).map_err(|e| e.to_string())?),
         "ncr" => format!("{}", math::discrete_adv::n_choose_r(parse_u64_arg(args, 1)?, parse_u64_arg(args, 2)?).map_err(|e| e.to_string())?),
@@ -568,7 +619,7 @@ pub(crate) fn exec_math_string(args: &[String]) -> Result<String, String> {
 }
 
 fn cmd_math(args: &[String]) -> Result<(), String> {
-    println!("{}", exec_math_string(args)?);
+    out_line(&exec_math_string(args)?);
     Ok(())
 }
 
@@ -603,7 +654,12 @@ pub(crate) fn exec_logic_string(args: &[String]) -> Result<String, String> {
         "unsat" => if logic::propositional::is_contradiction(&p) { "CONTRADICTION" } else { "SATISFIABLE" }.to_string(),
         "models" => {
             let ms = logic::propositional::enumerate_models(&p, 16);
-            let mut lines = vec![format!("{} model(s):", ms.len())];
+            let header = if ms.len() >= 16 {
+                "showing first 16 model(s) (cap reached; more may exist):".to_string()
+            } else {
+                format!("{} model(s):", ms.len())
+            };
+            let mut lines = vec![header];
             for m in ms {
                 let kvs: Vec<String> = m.iter().map(|(k, v)| format!("{}={}", k, v)).collect();
                 lines.push(format!("  {}", kvs.join(" ")));
@@ -624,31 +680,32 @@ pub(crate) fn exec_logic_string(args: &[String]) -> Result<String, String> {
 }
 
 fn cmd_logic(args: &[String]) -> Result<(), String> {
-    println!("{}", exec_logic_string(args)?);
+    out_line(&exec_logic_string(args)?);
     Ok(())
 }
 
 fn cmd_audit() -> Result<(), String> {
     let exe = env::current_exe().map_err(|e| e.to_string())?;
     let bytes = fs::metadata(&exe).map_err(|e| e.to_string())?.len();
-    let mb = bytes as f64 / (1024.0 * 1024.0);
+    let mib = bytes as f64 / (1024.0 * 1024.0);
+    let mb_dec = bytes as f64 / 1_000_000.0;
     let target_mb = 10.0;
-    println!("=== ALEPH v{} Core Footprint Audit ===", mcp::SERVER_VERSION);
-    println!("  Executable    : {}", exe.display());
-    println!("  Binary size   : {} bytes ({:.2} KB / {:.3} MB)", bytes, bytes as f64 / 1024.0, mb);
-    println!("  Core target   : {:.2} MB -> {} ({:.1}% of budget used)", target_mb, if mb < target_mb { "PASS" } else { "OVER" }, 100.0 * mb / target_mb);
-    println!("  Dependencies  : 0 external crates (pure Rust std)");
-    println!("  MCP Plugin    : `aleph mcp` (JSON-RPC 2.0 stdio, 12 tools, 3 resources, 2 prompts)");
-    println!("  Math modules  : {}", math::engine_domains().len());
+    out_line(&format!("=== ALEPH v{} Core Footprint Audit ===", mcp::SERVER_VERSION));
+    out_line(&format!("  Executable    : {}", exe.display()));
+    out_line(&format!("  Binary size   : {} bytes ({:.2} KiB / {:.3} MiB / {:.3} MB decimal)", bytes, bytes as f64 / 1024.0, mib, mb_dec));
+    out_line(&format!("  Core target   : {:.2} MB -> {} ({:.1}% of budget used)", target_mb, if mb_dec < target_mb { "PASS" } else { "OVER" }, 100.0 * mb_dec / target_mb));
+    out_line("  Dependencies  : 0 external crates (pure Rust std)");
+    out_line("  MCP Plugin    : `aleph mcp` (JSON-RPC 2.0 stdio, 12 tools, 3 resources, 2 prompts)");
+    out_line(&format!("  Math modules  : {}", math::engine_domains().len()));
     for (n, d) in math::engine_domains() {
-        println!("    - {:<13}: {}", n, d);
+        out_line(&format!("    - {:<13}: {}", n, d));
     }
-    println!("  Logic modules : {}", logic::engine_domains().len());
+    out_line(&format!("  Logic modules : {}", logic::engine_domains().len()));
     for (n, d) in logic::engine_domains() {
-        println!("    - {:<15}: {}", n, d);
+        out_line(&format!("    - {:<15}: {}", n, d));
     }
-    println!("  Shared IR     : {} (AST -> IR1 -> fold/SCC/SAT -> S-exp round-trip)", ir::IR_VERSION);
-    println!("  Domain kits   : app/web, game, mesh/CAD (Sculta-Pipe .3mf/.step/.svg), video (.gif/.wav)");
+    out_line(&format!("  Shared IR     : {} (AST -> IR1 -> fold/SCC/SAT -> S-exp round-trip)", ir::IR_VERSION));
+    out_line("  Domain kits   : app/web, game, mesh/CAD (Sculta-Pipe .3mf/.step/.svg), video (.gif/.wav)");
     Ok(())
 }
 

@@ -42,6 +42,8 @@ pub struct MeshReport {
     pub edges: usize,
     pub boundary_edges: usize,
     pub non_manifold_edges: usize,
+    pub flipped_edges: usize,
+    pub consistent_winding: bool,
     pub watertight: bool,
     pub euler: i64,
     pub genus: i64,
@@ -57,15 +59,17 @@ pub struct MeshReport {
     pub bed_y: f64,
     pub bed_fit: bool,
     pub pla_grams_est: f64,
+    pub warnings: Vec<String>,
 }
 
 impl MeshReport {
     pub fn summary_line(&self) -> String {
-        format!(
-            "WT={} NM={} B={} χ={} g={} | V={} E={} F={} | {:.2}×{:.2}×{:.2} {} | vol={:.1} {}³ | overhang={:.1}% | bed={}({}×{}) | PLA≈{:.1}g",
+        let mut s = format!(
+            "WT={} NM={} B={} FLIP={} χ={} g={} | V={} E={} F={} | {:.2}×{:.2}×{:.2} {} | vol={:.1} {}³ | overhang={:.1}% | bed={}({}×{}) | PLA≈{:.1}g",
             if self.watertight { "ok" } else { "FAIL" },
             self.non_manifold_edges,
             self.boundary_edges,
+            self.flipped_edges,
             self.euler,
             self.genus,
             self.verts,
@@ -78,11 +82,15 @@ impl MeshReport {
             self.volume.abs(),
             self.units,
             self.overhang_pct,
-            if self.bed_fit { "FIT" } else { "OVERFLOW" },
+            if self.bed_fit { "FIT" } else { if self.tris == 0 { "EMPTY" } else { "OVERFLOW" } },
             self.bed_x as u32,
             self.bed_y as u32,
             self.pla_grams_est,
-        )
+        );
+        if !self.warnings.is_empty() {
+            s.push_str(&format!(" | WARN: {}", self.warnings.join("; ")));
+        }
+        s
     }
 }
 
@@ -96,11 +104,13 @@ pub struct MeshData {
     pub bed_x: f64,
     pub bed_y: f64,
     pub strict: bool,
+    pub warnings: Vec<String>,
 }
 
 impl MeshData {
     pub fn inspect(&self) -> MeshReport {
         let mut edge_counts: HashMap<(u32, u32), usize> = HashMap::with_capacity(self.triangles.len() * 2);
+        let mut directed_edges: HashMap<(u32, u32), usize> = HashMap::with_capacity(self.triangles.len() * 3);
         let mut bmin = Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
         let mut bmax = Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
 
@@ -122,6 +132,7 @@ impl MeshData {
             for (u, w) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
                 let key = if u < w { (u, w) } else { (w, u) };
                 *edge_counts.entry(key).or_insert(0) += 1;
+                *directed_edges.entry((u, w)).or_insert(0) += 1;
             }
             let a = self.vertices[t[0] as usize];
             let b = self.vertices[t[1] as usize];
@@ -143,14 +154,28 @@ impl MeshData {
         let edges = edge_counts.len();
         let boundary_edges = edge_counts.values().filter(|&&c| c == 1).count();
         let non_manifold_edges = edge_counts.values().filter(|&&c| c > 2).count();
-        let watertight = !self.triangles.is_empty() && boundary_edges == 0 && non_manifold_edges == 0;
+        // Two adjacent triangles sharing an undirected edge must traverse it in opposite directions
+        let flipped_edges = directed_edges.values().filter(|&&c| c > 1).count();
+        let consistent_winding = !self.triangles.is_empty() && flipped_edges == 0;
+        let watertight = !self.triangles.is_empty()
+            && boundary_edges == 0
+            && non_manifold_edges == 0
+            && consistent_winding;
         let euler = self.vertices.len() as i64 - edges as i64 + self.triangles.len() as i64;
         let genus = if watertight { ((2 - euler) / 2).max(0) } else { 0 };
 
         let sx = (bmax.x - bmin.x).max(0.0);
         let sy = (bmax.y - bmin.y).max(0.0);
         let sz = (bmax.z - bmin.z).max(0.0);
-        let bed_fit = sx <= self.bed_x && sz <= self.bed_y;
+        let bed_fit = !self.triangles.is_empty() && sx <= self.bed_x && sz <= self.bed_y;
+
+        let mut warnings = self.warnings.clone();
+        if self.triangles.is_empty() {
+            warnings.push("mesh is empty (0 triangles)".to_string());
+        }
+        if !self.triangles.is_empty() && !consistent_winding {
+            warnings.push(format!("inconsistent triangle winding ({} flipped half-edges)", flipped_edges));
+        }
 
         // Convert volume to cm^3 if units == "mm"
         let vol_cm3 = if self.units == "mm" { signed_vol.abs() / 1000.0 } else { signed_vol.abs() };
@@ -163,6 +188,8 @@ impl MeshData {
             edges,
             boundary_edges,
             non_manifold_edges,
+            flipped_edges,
+            consistent_winding,
             watertight,
             euler,
             genus,
@@ -178,6 +205,7 @@ impl MeshData {
             bed_y: self.bed_y,
             bed_fit,
             pla_grams_est,
+            warnings,
         }
     }
 
@@ -443,15 +471,15 @@ draw();
 </html>
 "#,
             title = html_escape(&self.name),
-            slug = self.name.to_lowercase().replace(' ', "_"),
-            accent = self.accent,
+            slug = crate::domains::js_str(&self.name.to_lowercase().replace(' ', "_")),
+            accent = crate::domains::sanitize_css_color(&self.accent, "#38bdf8"),
             wt_badge = wt_badge,
             wt_color = wt_color,
             nm = mr.non_manifold_edges,
             be = mr.boundary_edges,
             fit_badge = fit_badge,
             proved = report.proved_count(),
-            units = self.units,
+            units = html_escape(&self.units),
             sx = mr.size_x,
             sy = mr.size_y,
             sz = mr.size_z,
@@ -749,11 +777,22 @@ fn sdf_normal(expr: &Expr, p: Vec3, eps: f64) -> Vec3 {
     Vec3::new(dx, dy, dz).norm()
 }
 
-/// Extract watertight triangle mesh using Marching Tetrahedra (6 tets/cube) with vertex dedup.
+/// Extract watertight triangle mesh using Marching Tetrahedra (6 tets/cube) with vertex dedup
+/// and BFS half-edge winding propagation for guaranteed consistent outward orientation.
 pub fn build_mesh(d: &DomainDecl) -> MeshData {
-    let res = get_prop_num(&d.entries, "resolution").unwrap_or(28.0).clamp(12.0, 56.0) as usize;
+    let mut warnings: Vec<String> = Vec::new();
+    let raw_res = get_prop_num(&d.entries, "resolution").unwrap_or(28.0);
+    if raw_res > 64.0 {
+        warnings.push(format!("resolution {:.0} exceeds max 64; clamped to 64", raw_res));
+    } else if raw_res < 4.0 {
+        warnings.push(format!("resolution {:.0} below min 4; clamped to 4", raw_res));
+    }
+    let res = raw_res.clamp(4.0, 64.0) as usize;
     let bounds = get_prop_num(&d.entries, "bounds").unwrap_or(2.0).clamp(0.5, 250.0);
-    let accent = get_prop_str(&d.entries, "accent").unwrap_or_else(|| "#38bdf8".into());
+    let accent = crate::domains::sanitize_css_color(
+        &get_prop_str(&d.entries, "accent").unwrap_or_else(|| "#38bdf8".into()),
+        "#38bdf8",
+    );
     let units = get_prop_str(&d.entries, "units").unwrap_or_else(|| if bounds > 8.0 { "mm".into() } else { "unit".into() });
     let strict = get_prop_str(&d.entries, "strict").map(|s| s == "true").unwrap_or(false);
 
@@ -908,5 +947,103 @@ pub fn build_mesh(d: &DomainDecl) -> MeshData {
         }
     }
 
-    MeshData { name: d.name.clone(), vertices, normals, triangles, accent, units, bed_x, bed_y, strict }
+    // Enforce consistent outward winding per connected component using BFS over half-edges
+    // plus signed-volume orientation check (fixes flipped faces at sharp corners/thin walls).
+    orient_mesh_consistently(&vertices, &mut triangles, &mut normals);
+
+    MeshData { name: d.name.clone(), vertices, normals, triangles, accent, units, bed_x, bed_y, strict, warnings }
+}
+
+fn orient_mesh_consistently(vertices: &[Vec3], triangles: &mut [[u32; 3]], normals: &mut [Vec3]) {
+    use std::collections::VecDeque;
+    if triangles.is_empty() {
+        return;
+    }
+    // Map undirected edge (min, max) -> list of (tri_idx, raw_dir) where raw_dir = (u < v).
+    let mut edge_adj: HashMap<(u32, u32), Vec<(usize, bool)>> = HashMap::with_capacity(triangles.len() * 2);
+    for (ti, t) in triangles.iter().enumerate() {
+        for (u, v) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+            let (key, dir) = if u < v { ((u, v), true) } else { ((v, u), false) };
+            edge_adj.entry(key).or_default().push((ti, dir));
+        }
+    }
+
+    let mut visited = vec![false; triangles.len()];
+    let mut flipped = vec![false; triangles.len()];
+    let mut comp = Vec::new();
+    let mut queue = VecDeque::new();
+
+    for start in 0..triangles.len() {
+        if visited[start] {
+            continue;
+        }
+        visited[start] = true;
+        flipped[start] = false;
+        comp.clear();
+        queue.push_back(start);
+
+        while let Some(ti) = queue.pop_front() {
+            comp.push(ti);
+            let t = triangles[ti];
+            for (u, v) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+                let (key, raw_i) = if u < v { ((u, v), true) } else { ((v, u), false) };
+                let eff_i = raw_i ^ flipped[ti];
+                if let Some(nbrs) = edge_adj.get(&key) {
+                    if nbrs.len() != 2 {
+                        continue; // Skip boundary/non-manifold edges during propagation
+                    }
+                    for &(tj, raw_j) in nbrs {
+                        if tj == ti || visited[tj] {
+                            continue;
+                        }
+                        // Consistent orientation across shared edge requires opposite traversal directions
+                        flipped[tj] = raw_j == eff_i;
+                        visited[tj] = true;
+                        queue.push_back(tj);
+                    }
+                }
+            }
+        }
+
+        // Compute component signed volume; if negative, invert the entire component so normals point outward
+        let mut comp_vol = 0.0;
+        for &ti in &comp {
+            let mut t = triangles[ti];
+            if flipped[ti] {
+                t.swap(1, 2);
+            }
+            let a = vertices[t[0] as usize];
+            let b = vertices[t[1] as usize];
+            let c = vertices[t[2] as usize];
+            comp_vol += a.dot(b.cross(c)) / 6.0;
+        }
+        if comp_vol < 0.0 {
+            for &ti in &comp {
+                flipped[ti] = !flipped[ti];
+            }
+        }
+    }
+
+    for (ti, t) in triangles.iter_mut().enumerate() {
+        if flipped[ti] {
+            t.swap(1, 2);
+        }
+    }
+
+    // Recompute area-weighted smooth vertex normals to match oriented triangle winding
+    let mut acc = vec![Vec3::new(0.0, 0.0, 0.0); vertices.len()];
+    for t in triangles.iter() {
+        let a = vertices[t[0] as usize];
+        let b = vertices[t[1] as usize];
+        let c = vertices[t[2] as usize];
+        let fnrm = b.sub(a).cross(c.sub(a));
+        acc[t[0] as usize] = acc[t[0] as usize].add(fnrm);
+        acc[t[1] as usize] = acc[t[1] as usize].add(fnrm);
+        acc[t[2] as usize] = acc[t[2] as usize].add(fnrm);
+    }
+    for (i, nrm) in normals.iter_mut().enumerate() {
+        if acc[i].len() > 1e-12 {
+            *nrm = acc[i].norm();
+        }
+    }
 }

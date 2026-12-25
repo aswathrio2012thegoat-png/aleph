@@ -3,18 +3,31 @@ use crate::lexer::{tokenize, Token, TokenKind};
 use crate::span::{Diagnostic, Span};
 use crate::units::Unit;
 
+const MAX_PARSE_DEPTH: usize = 64;
+
 pub struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    depth: usize,
 }
 
 pub fn parse(src: &str) -> Result<Program, Diagnostic> {
     let tokens = tokenize(src)?;
-    let mut p = Parser { tokens, pos: 0 };
+    let mut p = Parser { tokens, pos: 0, depth: 0 };
     p.parse_program()
 }
 
 impl Parser {
+    fn enter_depth(&mut self, sp: Span) -> Result<(), Diagnostic> {
+        self.depth += 1;
+        if self.depth > MAX_PARSE_DEPTH {
+            return Err(Diagnostic::error("E109", sp, "nesting depth limit exceeded (max 64)"));
+        }
+        Ok(())
+    }
+    fn exit_depth(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
+    }
     fn peek(&self) -> &Token {
         self.tokens.get(self.pos).unwrap_or_else(|| self.tokens.last().unwrap())
     }
@@ -222,7 +235,7 @@ impl Parser {
             let ty = if self.eat(&TokenKind::Colon) {
                 self.parse_type()?
             } else {
-                TypeExpr { kind: TypeKind::Any, unit: None, refine: None, owned: false, span: sp }
+                TypeExpr { kind: TypeKind::Any, unit: None, unit_scale: None, refine: None, owned: false, span: sp }
             };
             params.push(Param { name, ty, span: sp });
             if !self.eat(&TokenKind::Comma) {
@@ -248,6 +261,7 @@ impl Parser {
             return Ok(TypeExpr {
                 kind: base.kind,
                 unit: base.unit,
+                unit_scale: base.unit_scale,
                 refine: Some(Refine::Pred(vname, Box::new(pred))),
                 owned,
                 span: start,
@@ -275,7 +289,7 @@ impl Parser {
         let mut refine = self.try_parse_range_refine()?;
 
         // Optional unit before inline refinement: e.g. `float kg { m >= 0 }` or `float kg[0..100]`
-        let mut unit = self.try_parse_type_unit();
+        let mut unit_pair = self.try_parse_type_unit();
 
         if refine.is_none() {
             refine = self.try_parse_range_refine()?;
@@ -290,11 +304,15 @@ impl Parser {
         }
 
         // Optional unit after inline refinement: e.g. `float { m >= 0 } kg`
-        if unit.is_none() {
-            unit = self.try_parse_type_unit();
+        if unit_pair.is_none() {
+            unit_pair = self.try_parse_type_unit();
         }
 
-        Ok(TypeExpr { kind, unit, refine, owned, span: sp })
+        let (unit, unit_scale) = match unit_pair {
+            Some((u, s)) => (Some(u), Some(s)),
+            None => (None, None),
+        };
+        Ok(TypeExpr { kind, unit, unit_scale, refine, owned, span: sp })
     }
 
     fn try_parse_range_refine(&mut self) -> Result<Option<Refine>, Diagnostic> {
@@ -357,7 +375,7 @@ impl Parser {
         false
     }
 
-    fn try_parse_type_unit(&mut self) -> Option<Unit> {
+    fn try_parse_type_unit(&mut self) -> Option<(Unit, f64)> {
         let name = match &self.peek().kind {
             TokenKind::Ident(s) => s.clone(),
             _ => return None,
@@ -379,7 +397,6 @@ impl Parser {
         }
         loop {
             if matches!(self.peek().kind, TokenKind::Slash | TokenKind::Star) {
-                // Only consume if the token right after is a known unit identifier
                 if let TokenKind::Ident(next_u) = &self.peek_at(1).kind {
                     if Unit::from_suffix(next_u).is_some() {
                         let op = if self.eat(&TokenKind::Slash) { '/' } else { self.advance(); '*' };
@@ -405,7 +422,7 @@ impl Parser {
             }
             break;
         }
-        Unit::parse_expr(&unit_str)
+        Unit::parse_expr_with_scale(&unit_str)
     }
 
     fn parse_domain(&mut self) -> Result<DomainDecl, Diagnostic> {
@@ -570,6 +587,7 @@ impl Parser {
 
     fn parse_block(&mut self) -> Result<Block, Diagnostic> {
         let sp = self.expect(TokenKind::LBrace, "'{'")?.span;
+        self.enter_depth(sp)?;
         let mut stmts = Vec::new();
         let mut tail = None;
         self.eat_semis();
@@ -586,6 +604,7 @@ impl Parser {
             stmts.push(stmt);
         }
         self.expect(TokenKind::RBrace, "'}'")?;
+        self.exit_depth();
         Ok(Block { stmts, tail, span: sp })
     }
 
@@ -732,9 +751,17 @@ impl Parser {
     }
 
     fn parse_expr(&mut self, min_prec: u8) -> Result<Expr, Diagnostic> {
+        let start_sp = self.peek().span;
+        self.enter_depth(start_sp)?;
         let mut lhs = self.parse_prefix()?;
+        let mut chain_len = 0usize;
 
         loop {
+            chain_len += 1;
+            if chain_len > MAX_PARSE_DEPTH {
+                self.exit_depth();
+                return Err(Diagnostic::error("E109", self.peek().span, "expression chain depth limit exceeded (max 128)"));
+            }
             // Range operators `..` and `..=`
             if min_prec == 0 && self.check(&TokenKind::DotDotEq) {
                 let sp = self.advance().span;
@@ -791,6 +818,7 @@ impl Parser {
             lhs = Expr::new(ExprKind::Binary { op, lhs: Box::new(lhs), rhs: Box::new(rhs) }, op_sp);
         }
 
+        self.exit_depth();
         Ok(lhs)
     }
 
@@ -852,8 +880,10 @@ impl Parser {
                 let else_br = if self.eat(&TokenKind::Else) {
                     if self.check(&TokenKind::If) {
                         let e_sp = self.peek().span;
-                        let nested = self.parse_prefix()?;
-                        Some(Block { stmts: Vec::new(), tail: Some(Box::new(nested)), span: e_sp })
+                        self.enter_depth(e_sp)?;
+                        let nested = self.parse_prefix();
+                        self.exit_depth();
+                        Some(Block { stmts: Vec::new(), tail: Some(Box::new(nested?)), span: e_sp })
                     } else {
                         Some(self.parse_block()?)
                     }

@@ -2,8 +2,8 @@
   "openapi": "3.1.0",
   "info": {
     "title": "ALEPH Universal AI-Agent Plugin API",
-    "version": "0.5.0",
-    "description": "REST/OpenAPI wrapper over ALEPH's pure-Rust MCP server (Math, Logic/SAT, formal proofs, IR1, @ALC1, Sculta-Pipe CAD, app/game/video builder)."
+    "version": "0.6.0",
+    "description": "REST/OpenAPI wrapper over ALEPH's pure-Rust MCP server (Math, Logic/SAT, sound formal proofs, IR1, @ALC1, Sculta-Pipe CAD, app/game/video builder)."
   },
   "servers": [
     {
@@ -36,8 +36,8 @@
     "/tools/aleph_check": {
       "post": {
         "operationId": "aleph_check",
-        "summary": "Type-check, dimensional-unit-check, and formally verify ALEPH source code using the built-in hyper-math prover.",
-        "description": "Type-check, dimensional-unit-check, and formally verify ALEPH source code using the built-in hyper-math prover.",
+        "summary": "Type-check, dimensional-unit-check, and formally verify ALEPH source code using the built-in sound hyper-math prover. Re",
+        "description": "Type-check, dimensional-unit-check, and formally verify ALEPH source code using the built-in sound hyper-math prover. Returns error if any diagnostic, refutation, or unproved obligation exists.",
         "requestBody": {
           "required": true,
           "content": {
@@ -128,8 +128,8 @@
     "/tools/aleph_run": {
       "post": {
         "operationId": "aleph_run",
-        "summary": "Verify and execute ALEPH code on the built-in bytecode VM (with native Math & Logic builtins). Refuses execution if proo",
-        "description": "Verify and execute ALEPH code on the built-in bytecode VM (with native Math & Logic builtins). Refuses execution if proofs are refuted or unit errors exist.",
+        "summary": "Verify and execute ALEPH code on the built-in bytecode VM (exact checked i64 + BigInt, native Math & Logic builtins). Re",
+        "description": "Verify and execute ALEPH code on the built-in bytecode VM (exact checked i64 + BigInt, native Math & Logic builtins). Refuses execution if proofs are refuted or unit/type errors exist.",
         "requestBody": {
           "required": true,
           "content": {
@@ -174,8 +174,8 @@
     "/tools/aleph_distill": {
       "post": {
         "operationId": "aleph_distill",
-        "summary": "Run semantic necessity analysis (PDG backward slicing, prover branch/guard subsumption, copy propagation, CSE) and retur",
-        "description": "Run semantic necessity analysis (PDG backward slicing, prover branch/guard subsumption, copy propagation, CSE) and return minimal distilled ALEPH code with savings stats.",
+        "summary": "Run sound semantic necessity analysis (PDG backward slicing, prover branch/guard subsumption, mutation-safe copy prop, C",
+        "description": "Run sound semantic necessity analysis (PDG backward slicing, prover branch/guard subsumption, mutation-safe copy prop, CSE) and return minimal distilled ALEPH code with savings stats.",
         "requestBody": {
           "required": true,
           "content": {
@@ -266,8 +266,8 @@
     "/tools/aleph_pack": {
       "post": {
         "operationId": "aleph_pack",
-        "summary": "Compress ALEPH (.al) source into lossless bijective compact AI wire format (@ALC1).",
-        "description": "Compress ALEPH (.al) source into lossless bijective compact AI wire format (@ALC1).",
+        "summary": "Compress ALEPH (.al) source into AST-lossless compact AI wire format (@ALC1; comments dropped).",
+        "description": "Compress ALEPH (.al) source into AST-lossless compact AI wire format (@ALC1; comments dropped).",
         "requestBody": {
           "required": true,
           "content": {
@@ -312,8 +312,8 @@
     "/tools/aleph_unpack": {
       "post": {
         "operationId": "aleph_unpack",
-        "summary": "Decode lossless @ALC1 wire format back into canonically formatted human ALEPH (.al) code.",
-        "description": "Decode lossless @ALC1 wire format back into canonically formatted human ALEPH (.al) code.",
+        "summary": "Decode @ALC1 wire format back into canonically formatted human ALEPH (.al) code.",
+        "description": "Decode @ALC1 wire format back into canonically formatted human ALEPH (.al) code.",
         "requestBody": {
           "required": true,
           "content": {
@@ -461,8 +461,8 @@
     "/tools/aleph_cad_inspect": {
       "post": {
         "operationId": "aleph_cad_inspect",
-        "summary": "Inspect Sculta-Pipe 3D CAD mesh blocks in ALEPH code for watertightness (WT), non-manifold edges (NM), boundary edges (B",
-        "description": "Inspect Sculta-Pipe 3D CAD mesh blocks in ALEPH code for watertightness (WT), non-manifold edges (NM), boundary edges (B), Euler characteristic, genus, volume, overhang %, and 256x256 bed fit.",
+        "summary": "Inspect Sculta-Pipe 3D CAD mesh blocks in ALEPH code for watertightness (WT), directed half-edge winding consistency (FL",
+        "description": "Inspect Sculta-Pipe 3D CAD mesh blocks in ALEPH code for watertightness (WT), directed half-edge winding consistency (FLIP), non-manifold edges (NM), boundary edges (B), Euler characteristic, genus, volume, overhang %, and 256x256 bed fit.",
         "requestBody": {
           "required": true,
           "content": {
@@ -508,7 +508,7 @@
       "post": {
         "operationId": "aleph_build",
         "summary": "Compile ALEPH domain blocks (app/web HTML, game Canvas HTML, Sculta-Pipe CAD .obj/.stl/.3mf/.step/.svg, video .gif/.wav)",
-        "description": "Compile ALEPH domain blocks (app/web HTML, game Canvas HTML, Sculta-Pipe CAD .obj/.stl/.3mf/.step/.svg, video .gif/.wav) into a target directory.",
+        "description": "Compile ALEPH domain blocks (app/web HTML, game Canvas HTML, Sculta-Pipe CAD .obj/.stl/.3mf/.step/.svg, video .gif/.wav) into a sandboxed directory inside ALEPH_BUILD_ROOT (default: cwd).",
         "requestBody": {
           "required": true,
           "content": {
@@ -522,7 +522,11 @@
                   },
                   "out_dir": {
                     "type": "string",
-                    "description": "Directory path to write generated artifacts."
+                    "description": "Subdirectory path inside ALEPH_BUILD_ROOT (rejects '..' traversal and symlink escapes)."
+                  },
+                  "overwrite": {
+                    "type": "boolean",
+                    "description": "Optional: set true to overwrite existing output files (default: false)."
                   }
                 },
                 "required": [

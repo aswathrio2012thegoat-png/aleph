@@ -20,19 +20,19 @@ use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 
 pub const SERVER_NAME: &str = "aleph";
-pub const SERVER_VERSION: &str = "0.5.0";
+pub const SERVER_VERSION: &str = "0.6.0";
 const SUPPORTED_VERSIONS: &[&str] = &["2025-03-26", "2024-11-05"];
 
 const LANGUAGE_SPEC_URI: &str = "aleph://spec/language";
 const IR1_SPEC_URI: &str = "aleph://spec/ir1";
 const AUDIT_URI: &str = "aleph://audit";
 
-const LANGUAGE_SPEC_TEXT: &str = r#"# ALEPH v0.5.0 Quick Spec for AI Agents
+const LANGUAGE_SPEC_TEXT: &str = r#"# ALEPH v0.6.0 Quick Spec for AI Agents
 - Functions: `fn name(x: int[1..100]) -> int pre x > 0 post result >= x { return x }`
-- Types: `int`, `float`, `bool`, `str`, `list[T]`, affine `own`, units (`m`, `s`, `kg`, `rad`, `px`, `norm`, `Hz`, `mps`, `mps2`, `N`, `J`, `kJ`, `W`, `kW`, `Pa`).
-- Refinements: `int[0..100]`, `float[0..]`, `float { m >= 0 } kg`, `float kg { m >= 0 }`.
-- Theorems: `prove id(x: float[-10..10]) { x * x >= 0 }`
-- Control flow: `if c { ... } else { ... }`, `for i in 0..n { ... }`, `for i in 0..=n { ... }`, `while c { ... }`, `mut x = 0`, `x += 1`, `out expr`.
+- Types: `int` (exact 64-bit checked arithmetic, `BigInt` for exact combinatorics/fib), `float`, `bool`, `str`, `list[T]`, affine `own`, units (`m`, `s`, `kg`, `rad`, `px`, `norm`, `Hz`, `mps`, `mps2`, `N`, `J`, `kJ`, `W`, `kW`, `Pa`).
+- Refinements: `int[0..100]`, `float[0..]`, `float { m >= 0 } kg`, `float kg { m >= 0 }`. Bounds scale by unit prefix and are checked at call sites and runtime.
+- Theorems: `prove id(x: float[-10..10]) { x * x >= 0 }` — sound outward-rounded interval / exact rational FM / exact symbolic proving (no hidden epsilons).
+- Control flow: `if c { ... } else { ... }`, `for i in 0..n inv P { ... }`, `for i in 0..=n inv P { ... }`, `while c inv P { ... }`, `mut x = 0`, `x += 1`, `out expr`.
 - Native Math/Logic builtins: `is_prime(n)`, `gcd(a, b)`, `lcm(a, b)`, `mod_pow(b, e, m)`, `totient(n)`, `ncr(n, r)`, `npr(n, r)`, `catalan(n)`, `fib_exact(n)`, `normal_cdf(x, mu, sigma)`, `entropy_bits([...])`, `mat_det2(a, b, c, d)`, `mandelbrot(re, im, max_iter)`, `sha256_hex(s)`, `sat_check(formula)`, `sqrt(x)`, `abs(x)`, `min(...)`, `max(...)`, `clamp(x, lo, hi)`.
 - Sculta-Pipe CAD: `mesh "Part" { strict = true; solid = gridfinity_bin(2, 1, 6) | align_z0() }`
 - Domains: `app`, `web`, `game`, `mesh` (exports `.obj`, `.stl`, `.3mf`, `.step`, `.svg`, `_3d.html`), `video` (`.gif`, `.wav`, `_studio.html`).
@@ -42,7 +42,7 @@ const IR1_SPEC_TEXT: &str = r#"# ALEPH Universal Shared IR (IR1)
 - Canonical header: `@IR1` followed by deterministic S-expressions:
   `(alias ...)`, `(glob ...)`, `(fn pub out name params ret pres posts dec deps body)`, `(prove ...)`, `(dom ...)`.
 - `aleph ir` runs constant & ground math folding (`is_prime`, `gcd`, `totient`), Tarjan SCC cycle & Kahn topological analysis, and DPLL propositional SAT checks on preconditions.
-- Use `@ALC1` (`aleph_pack`/`aleph_unpack`) when minimal-token wire compression is desired (~43% smaller bytes on `examples/proofs.al`).
+- Use `@ALC1` (`aleph_pack`/`aleph_unpack`) for compact wire format lossless over the AST (comments dropped by lexer).
 "#;
 
 pub fn run_stdio_server() -> Result<(), String> {
@@ -56,8 +56,12 @@ pub fn run_stdio_server() -> Result<(), String> {
             continue;
         }
         if let Some(resp) = handle_jsonrpc_line(trimmed) {
-            writeln!(out, "{}", resp).map_err(|e| format!("stdout write error: {}", e))?;
-            out.flush().map_err(|e| format!("stdout flush error: {}", e))?;
+            if let Err(e) = writeln!(out, "{}", resp).and_then(|_| out.flush()) {
+                if e.kind() == io::ErrorKind::BrokenPipe {
+                    return Ok(());
+                }
+                return Err(format!("stdout write error: {}", e));
+            }
         }
     }
     Ok(())
@@ -66,6 +70,7 @@ pub fn run_stdio_server() -> Result<(), String> {
 /// Canonical JSON array of tool definitions (used by `tools/list` and `aleph mcp --tools-json`).
 pub fn tools_list_json() -> Json {
     let prop_str = |desc: &str| Json::obj(vec![("type", Json::s("string")), ("description", Json::s(desc))]);
+    let prop_bool = |desc: &str| Json::obj(vec![("type", Json::s("boolean")), ("description", Json::s(desc))]);
     let prop_arr_str = |desc: &str| {
         Json::obj(vec![
             ("type", Json::s("array")),
@@ -91,7 +96,7 @@ pub fn tools_list_json() -> Json {
     Json::Arr(vec![
         tool(
             "aleph_check",
-            "Type-check, dimensional-unit-check, and formally verify ALEPH source code using the built-in hyper-math prover.",
+            "Type-check, dimensional-unit-check, and formally verify ALEPH source code using the built-in sound hyper-math prover. Returns error if any diagnostic, refutation, or unproved obligation exists.",
             vec![("code", prop_str("ALEPH (.al) source code to verify."))],
             vec!["code"],
         ),
@@ -103,13 +108,13 @@ pub fn tools_list_json() -> Json {
         ),
         tool(
             "aleph_run",
-            "Verify and execute ALEPH code on the built-in bytecode VM (with native Math & Logic builtins). Refuses execution if proofs are refuted or unit errors exist.",
+            "Verify and execute ALEPH code on the built-in bytecode VM (exact checked i64 + BigInt, native Math & Logic builtins). Refuses execution if proofs are refuted or unit/type errors exist.",
             vec![("code", prop_str("ALEPH (.al) source code containing fn main()."))],
             vec!["code"],
         ),
         tool(
             "aleph_distill",
-            "Run semantic necessity analysis (PDG backward slicing, prover branch/guard subsumption, copy propagation, CSE) and return minimal distilled ALEPH code with savings stats.",
+            "Run sound semantic necessity analysis (PDG backward slicing, prover branch/guard subsumption, mutation-safe copy prop, CSE) and return minimal distilled ALEPH code with savings stats.",
             vec![("code", prop_str("ALEPH (.al) source code to prune and optimize."))],
             vec!["code"],
         ),
@@ -121,13 +126,13 @@ pub fn tools_list_json() -> Json {
         ),
         tool(
             "aleph_pack",
-            "Compress ALEPH (.al) source into lossless bijective compact AI wire format (@ALC1).",
+            "Compress ALEPH (.al) source into AST-lossless compact AI wire format (@ALC1; comments dropped).",
             vec![("code", prop_str("ALEPH (.al) source code."))],
             vec!["code"],
         ),
         tool(
             "aleph_unpack",
-            "Decode lossless @ALC1 wire format back into canonically formatted human ALEPH (.al) code.",
+            "Decode @ALC1 wire format back into canonically formatted human ALEPH (.al) code.",
             vec![("packed", prop_str("@ALC1 compact wire-format payload."))],
             vec!["packed"],
         ),
@@ -151,16 +156,17 @@ pub fn tools_list_json() -> Json {
         ),
         tool(
             "aleph_cad_inspect",
-            "Inspect Sculta-Pipe 3D CAD mesh blocks in ALEPH code for watertightness (WT), non-manifold edges (NM), boundary edges (B), Euler characteristic, genus, volume, overhang %, and 256x256 bed fit.",
+            "Inspect Sculta-Pipe 3D CAD mesh blocks in ALEPH code for watertightness (WT), directed half-edge winding consistency (FLIP), non-manifold edges (NM), boundary edges (B), Euler characteristic, genus, volume, overhang %, and 256x256 bed fit.",
             vec![("code", prop_str("ALEPH (.al) source containing one or more `mesh` blocks."))],
             vec!["code"],
         ),
         tool(
             "aleph_build",
-            "Compile ALEPH domain blocks (app/web HTML, game Canvas HTML, Sculta-Pipe CAD .obj/.stl/.3mf/.step/.svg, video .gif/.wav) into a target directory.",
+            "Compile ALEPH domain blocks (app/web HTML, game Canvas HTML, Sculta-Pipe CAD .obj/.stl/.3mf/.step/.svg, video .gif/.wav) into a sandboxed directory inside ALEPH_BUILD_ROOT (default: cwd).",
             vec![
                 ("code", prop_str("ALEPH (.al) source containing domain blocks.")),
-                ("out_dir", prop_str("Directory path to write generated artifacts.")),
+                ("out_dir", prop_str("Subdirectory path inside ALEPH_BUILD_ROOT (rejects '..' traversal and symlink escapes).")),
+                ("overwrite", prop_bool("Optional: set true to overwrite existing output files (default: false).")),
             ],
             vec!["code", "out_dir"],
         ),
@@ -173,7 +179,7 @@ pub fn tools_list_json() -> Json {
     ])
 }
 
-/// Process a single JSON-RPC 2.0 request/notification line. Returns `None` for notifications.
+/// Process a single JSON-RPC 2.0 request, notification, or batch line. Returns `None` if no response is due.
 pub fn handle_jsonrpc_line(line: &str) -> Option<String> {
     let req = match parse_json(line) {
         Ok(v) => v,
@@ -181,15 +187,53 @@ pub fn handle_jsonrpc_line(line: &str) -> Option<String> {
             return Some(rpc_error(Json::Null, -32700, &format!("Parse error: {}", e)).stringify());
         }
     };
+    if let Json::Arr(items) = req {
+        if items.is_empty() {
+            return Some(rpc_error(Json::Null, -32600, "Invalid Request: empty batch").stringify());
+        }
+        let mut responses = Vec::new();
+        for item in items {
+            if let Some(r) = handle_single_rpc(item) {
+                responses.push(r);
+            }
+        }
+        if responses.is_empty() {
+            None
+        } else {
+            Some(Json::Arr(responses).stringify())
+        }
+    } else {
+        handle_single_rpc(req).map(|r| r.stringify())
+    }
+}
+
+fn handle_single_rpc(req: Json) -> Option<Json> {
+    if !matches!(req, Json::Obj(_)) {
+        return Some(rpc_error(Json::Null, -32600, "Invalid Request: expected object"));
+    }
     let id_opt = req.get("id").cloned();
+    if let Some(ver) = req.get("jsonrpc") {
+        if ver.as_str() != Some("2.0") {
+            let id = id_opt.unwrap_or(Json::Null);
+            return Some(rpc_error(id, -32600, "Invalid Request: jsonrpc must be \"2.0\""));
+        }
+    }
     let method = match req.get("method").and_then(|v| v.as_str()) {
         Some(m) => m,
         None => {
-            let id = id_opt?;
-            return Some(rpc_error(id, -32600, "Invalid Request: missing method").stringify());
+            let id = id_opt.unwrap_or(Json::Null);
+            return Some(rpc_error(id, -32600, "Invalid Request: missing method"));
         }
     };
     let params = req.get("params").cloned().unwrap_or(Json::Null);
+
+    // JSON-RPC 2.0 / MCP: notification methods must NOT include an id.
+    if method.starts_with("notifications/") {
+        if let Some(id) = id_opt {
+            return Some(rpc_error(id, -32600, "Invalid Request: notification must not include id"));
+        }
+        return None;
+    }
 
     // Notifications (no id) must never produce a response.
     let id = id_opt?;
@@ -213,7 +257,7 @@ pub fn handle_jsonrpc_line(line: &str) -> Option<String> {
                     ("serverInfo", Json::obj(vec![("name", Json::s(SERVER_NAME)), ("version", Json::s(SERVER_VERSION))])),
                     (
                         "instructions",
-                        Json::s("ALEPH v0.5.0 AI-native language, hyper-math prover, pure-Rust Math Engine, Logic/SAT Engine, IR1 optimizer, @ALC1 codec, and Sculta-Pipe CAD toolset (<1 MB core, zero external deps)."),
+                        Json::s("ALEPH v0.6.0 AI-native language, sound hyper-math prover, pure-Rust Math Engine, Logic/SAT Engine, IR1 optimizer, @ALC1 codec, and Sculta-Pipe CAD toolset (~1 MB core, zero external deps)."),
                     ),
                 ]),
             )
@@ -337,7 +381,7 @@ pub fn handle_jsonrpc_line(line: &str) -> Option<String> {
                 "aleph_cad_design" => {
                     let part = args.get("part").and_then(|v| v.as_str()).unwrap_or("parametric bracket");
                     let msg = format!(
-                        "Design a watertight Sculta-Pipe CAD `mesh` in ALEPH for: {}.\nUse `strict = true`, pipe transforms (`| align_z0()`), and verify with `aleph_cad_inspect` so WT=ok, NM=0, B=0, and bed=FIT(256x256).\nPrimitives: box(w,d,h), round_box(w,d,h,r), cyl(r,h), sphere(r), hex_prism(r,h), gridfinity_bin(nx,ny,u), gear(teeth,mod,h), cable_clip(...), esp32_case(...).",
+                        "Design a watertight Sculta-Pipe CAD `mesh` in ALEPH for: {}.\nUse `strict = true`, pipe transforms (`| align_z0()`), and verify with `aleph_cad_inspect` so WT=ok, FLIP=0, NM=0, B=0, and bed=FIT(256x256).\nPrimitives: box(w,d,h), round_box(w,d,h,r), cyl(r,h), sphere(r), hex_prism(r,h), gridfinity_bin(nx,ny,u), gear(teeth,mod,h), cable_clip(...), esp32_case(...).",
                         part
                     );
                     rpc_ok(
@@ -359,7 +403,7 @@ pub fn handle_jsonrpc_line(line: &str) -> Option<String> {
         }
         other => rpc_error(id, -32601, &format!("Method not found: {}", other)),
     };
-    Some(resp.stringify())
+    Some(resp)
 }
 
 fn rpc_ok(id: Json, result: Json) -> Json {
@@ -374,11 +418,22 @@ fn rpc_error(id: Json, code: i64, msg: &str) -> Json {
     ])
 }
 
-/// Dispatch an MCP tool call directly in-process. Returns `(output_text, is_error)`.
+/// Dispatch an MCP tool call directly in-process, catching panics so one bad request never kills the server.
 pub fn dispatch_tool(name: &str, args: &Json) -> (String, bool) {
-    match exec_tool(name, args) {
-        Ok(text) => (text, false),
-        Err(err) => (err, true),
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| exec_tool(name, args)));
+    match outcome {
+        Ok(Ok(text)) => (text, false),
+        Ok(Err(err)) => (err, true),
+        Err(payload) => {
+            let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                (*s).to_string()
+            } else if let Some(s) = payload.downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "unexpected internal panic".to_string()
+            };
+            (format!("internal error (caught): {}", msg), true)
+        }
     }
 }
 
@@ -402,8 +457,9 @@ fn format_report(report: &types::VerificationReport, verbose: bool) -> String {
         }
     } else {
         for p in &report.proofs {
-            if p.status == ProofStatus::Refuted {
-                lines.push(format!("[REFUTED ] {} ({}) {} — {}", p.label, p.method, p.span, p.detail));
+            if p.status == ProofStatus::Refuted || p.status == ProofStatus::Unproved {
+                let tag = if p.status == ProofStatus::Refuted { "REFUTED " } else { "UNPROVED" };
+                lines.push(format!("[{}] {} ({}) {} — {}", tag, p.label, p.method, p.span, p.detail));
             }
         }
     }
@@ -420,14 +476,16 @@ fn format_report(report: &types::VerificationReport, verbose: bool) -> String {
 fn audit_text() -> String {
     let exe = env::current_exe().ok();
     let bytes = exe.as_ref().and_then(|p| fs::metadata(p).ok()).map(|m| m.len()).unwrap_or(0);
-    let mb = bytes as f64 / (1024.0 * 1024.0);
+    let mib = bytes as f64 / (1024.0 * 1024.0);
+    let mb_dec = bytes as f64 / 1_000_000.0;
     let mut out = format!(
-        "ALEPH v{} | binary: {} bytes ({:.2} KB / {:.3} MB) | target: 10.00 MB ({}) | 0 external deps\n",
+        "ALEPH v{} | binary: {} bytes ({:.2} KiB / {:.3} MiB / {:.3} MB decimal) | target: 10.00 MB ({}) | 0 external deps\n",
         SERVER_VERSION,
         bytes,
         bytes as f64 / 1024.0,
-        mb,
-        if mb < 10.0 { "PASS" } else { "OVER" }
+        mib,
+        mb_dec,
+        if mb_dec < 10.0 { "PASS" } else { "OVER" }
     );
     out.push_str(&format!("Math modules ({}):\n", math::engine_domains().len()));
     for (n, d) in math::engine_domains() {
@@ -441,6 +499,60 @@ fn audit_text() -> String {
     out
 }
 
+fn resolve_sandboxed_out_dir(out_dir: &str) -> Result<PathBuf, String> {
+    use std::path::Component;
+    if out_dir.trim().is_empty() {
+        return Err("out_dir must not be empty".into());
+    }
+    let root_raw = match env::var("ALEPH_BUILD_ROOT") {
+        Ok(v) if !v.trim().is_empty() => PathBuf::from(v),
+        _ => env::current_dir().map_err(|e| format!("failed to resolve cwd: {}", e))?,
+    };
+    fs::create_dir_all(&root_raw).map_err(|e| format!("invalid ALEPH_BUILD_ROOT: {}", e))?;
+    let root = fs::canonicalize(&root_raw).map_err(|e| format!("failed to canonicalize build root: {}", e))?;
+
+    let req_path = PathBuf::from(out_dir);
+    if req_path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err("out_dir must not contain '..' path traversal components".into());
+    }
+
+    let candidate = if req_path.is_absolute() {
+        req_path
+    } else {
+        root.join(&req_path)
+    };
+
+    // Walk deepest existing ancestor to catch symlink escapes before create_dir_all
+    let mut probe = candidate.as_path();
+    while !probe.exists() {
+        match probe.parent() {
+            Some(p) if !p.as_os_str().is_empty() => probe = p,
+            _ => return Err("out_dir escapes ALEPH_BUILD_ROOT".into()),
+        }
+    }
+    let probe_canon = fs::canonicalize(probe).map_err(|e| format!("failed to canonicalize out_dir: {}", e))?;
+    if !probe_canon.starts_with(&root) {
+        return Err(format!("out_dir '{}' escapes sandbox root '{}'", out_dir, root.display()));
+    }
+
+    fs::create_dir_all(&candidate).map_err(|e| e.to_string())?;
+    let final_canon = fs::canonicalize(&candidate).map_err(|e| e.to_string())?;
+    if !final_canon.starts_with(&root) {
+        return Err(format!("out_dir '{}' escapes sandbox root '{}'", out_dir, root.display()));
+    }
+    Ok(final_canon)
+}
+
+fn write_artifact(path: &std::path::Path, data: &[u8], overwrite: bool) -> Result<(), String> {
+    if path.exists() && !overwrite {
+        return Err(format!(
+            "refusing to overwrite existing file '{}' (pass overwrite: true to replace)",
+            path.display()
+        ));
+    }
+    fs::write(path, data).map_err(|e| e.to_string())
+}
+
 fn exec_tool(name: &str, args: &Json) -> Result<String, String> {
     match name {
         "aleph_check" | "aleph_prove" => {
@@ -448,7 +560,11 @@ fn exec_tool(name: &str, args: &Json) -> Result<String, String> {
             let prog = parser::parse(code).map_err(|d| d.to_string())?;
             let report = types::verify_program(&prog);
             let txt = format_report(&report, name == "aleph_prove");
-            if report.has_errors() { Err(txt) } else { Ok(txt) }
+            if report.has_errors() || report.unproved_count() > 0 {
+                Err(txt)
+            } else {
+                Ok(txt)
+            }
         }
         "aleph_run" => {
             let code = req_str(args, "code")?;
@@ -551,7 +667,7 @@ fn exec_tool(name: &str, args: &Json) -> Result<String, String> {
                             mr.bbox_max.x, mr.bbox_max.z, mr.bbox_max.y,
                             mr.units
                         ));
-                        if mesh.strict && (!mr.watertight || !mr.bed_fit) {
+                        if mesh.strict && (!mr.watertight || !mr.consistent_winding || !mr.bed_fit || !mr.warnings.is_empty()) {
                             strict_fail = true;
                         }
                     }
@@ -565,13 +681,21 @@ fn exec_tool(name: &str, args: &Json) -> Result<String, String> {
         "aleph_build" => {
             let code = req_str(args, "code")?;
             let out_dir = req_str(args, "out_dir")?;
+            let overwrite = args.get("overwrite").and_then(|v| v.as_bool()).unwrap_or(false);
             let prog = parser::parse(code).map_err(|d| d.to_string())?;
             let report = types::verify_program(&prog);
             if report.has_errors() {
                 return Err(format_report(&report, false));
             }
-            let base = PathBuf::from(out_dir);
-            fs::create_dir_all(&base).map_err(|e| e.to_string())?;
+            let base = resolve_sandboxed_out_dir(out_dir)?;
+            let all_fns: Vec<crate::ast::FnDecl> = prog
+                .items
+                .iter()
+                .filter_map(|it| match it {
+                    Item::Fn(f) => Some(f.clone()),
+                    _ => None,
+                })
+                .collect();
             let mut built = Vec::new();
             for item in &prog.items {
                 if let Item::Domain(d) = item {
@@ -579,33 +703,38 @@ fn exec_tool(name: &str, args: &Json) -> Result<String, String> {
                     match d.kind {
                         DomainKind::App | DomainKind::Web => {
                             let p = base.join(format!("{}.html", slug));
-                            fs::write(&p, domains::web::build_web_html(d, &report)).map_err(|e| e.to_string())?;
+                            let html = domains::web::build_web_html_with_fns(d, &report, &all_fns);
+                            write_artifact(&p, html.as_bytes(), overwrite)?;
                             built.push(format!("Built [{}] {}", d.kind.as_str(), p.display()));
                         }
                         DomainKind::Game => {
                             let p = base.join(format!("{}.html", slug));
-                            fs::write(&p, domains::game::build_game_html(d, &report)).map_err(|e| e.to_string())?;
+                            let html = domains::game::build_game_html(d, &report);
+                            write_artifact(&p, html.as_bytes(), overwrite)?;
                             built.push(format!("Built [game] {}", p.display()));
                         }
                         DomainKind::Mesh => {
                             let mesh = domains::mesh3d::build_mesh(d);
                             let mr = mesh.inspect();
-                            if mesh.strict && (!mr.watertight || !mr.bed_fit) {
+                            if mesh.strict && (!mr.watertight || !mr.consistent_winding || !mr.bed_fit || !mr.warnings.is_empty()) {
                                 return Err(format!("strict CAD rejected '{}': {}", mesh.name, mr.summary_line()));
                             }
-                            fs::write(base.join(format!("{}.obj", slug)), mesh.to_obj()).map_err(|e| e.to_string())?;
-                            fs::write(base.join(format!("{}.stl", slug)), mesh.to_stl_binary()).map_err(|e| e.to_string())?;
-                            fs::write(base.join(format!("{}.3mf", slug)), domains::cad_export::export_3mf(&mesh)).map_err(|e| e.to_string())?;
-                            fs::write(base.join(format!("{}.step", slug)), domains::cad_export::export_step_faceted(&mesh)).map_err(|e| e.to_string())?;
-                            fs::write(base.join(format!("{}_blueprint.svg", slug)), domains::cad_export::export_blueprint_svg(&mesh, &mr)).map_err(|e| e.to_string())?;
-                            fs::write(base.join(format!("{}_3d.html", slug)), mesh.to_viewer_html(&report, &mr)).map_err(|e| e.to_string())?;
+                            if mr.tris == 0 {
+                                return Err(format!("mesh '{}' produced 0 triangles: {}", mesh.name, mr.summary_line()));
+                            }
+                            write_artifact(&base.join(format!("{}.obj", slug)), mesh.to_obj().as_bytes(), overwrite)?;
+                            write_artifact(&base.join(format!("{}.stl", slug)), &mesh.to_stl_binary(), overwrite)?;
+                            write_artifact(&base.join(format!("{}.3mf", slug)), &domains::cad_export::export_3mf(&mesh), overwrite)?;
+                            write_artifact(&base.join(format!("{}.step", slug)), domains::cad_export::export_step_faceted(&mesh).as_bytes(), overwrite)?;
+                            write_artifact(&base.join(format!("{}_blueprint.svg", slug)), domains::cad_export::export_blueprint_svg(&mesh, &mr).as_bytes(), overwrite)?;
+                            write_artifact(&base.join(format!("{}_3d.html", slug)), mesh.to_viewer_html(&report, &mr).as_bytes(), overwrite)?;
                             built.push(format!("Built [mesh/CAD] {} ({})", mesh.name, mr.summary_line()));
                         }
                         DomainKind::Video => {
                             let spec = domains::video::parse_video(d);
-                            fs::write(base.join(format!("{}.gif", slug)), domains::video::render_gif(&spec)).map_err(|e| e.to_string())?;
-                            fs::write(base.join(format!("{}.wav", slug)), domains::video::render_wav(&spec)).map_err(|e| e.to_string())?;
-                            fs::write(base.join(format!("{}_studio.html", slug)), domains::video::build_video_editor_html(&spec, &report)).map_err(|e| e.to_string())?;
+                            write_artifact(&base.join(format!("{}.gif", slug)), &domains::video::render_gif(&spec), overwrite)?;
+                            write_artifact(&base.join(format!("{}.wav", slug)), &domains::video::render_wav(&spec), overwrite)?;
+                            write_artifact(&base.join(format!("{}_studio.html", slug)), domains::video::build_video_editor_html(&spec, &report).as_bytes(), overwrite)?;
                             built.push(format!("Built [video] {} (.gif/.wav/_studio.html)", slug));
                         }
                     }
