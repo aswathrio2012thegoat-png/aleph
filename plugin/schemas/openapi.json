@@ -953,6 +953,203 @@
           }
         }
       }
+    },
+    "/tools/aleph_effects": {
+      "post": {
+        "operationId": "aleph_effects",
+        "summary": "Infer static transitive effects (pure, io, fs, net, conc, mut, hole) for every function and optionally enforce purity vi",
+        "description": "Infer static transitive effects (pure, io, fs, net, conc, mut, hole) for every function and optionally enforce purity via require_pure (emits E218 on violations).",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "code": {
+                    "type": "string",
+                    "description": "ALEPH (.al) source code to analyze."
+                  },
+                  "require_pure": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "Optional list of function names that must be pure."
+                  }
+                },
+                "required": [
+                  "code"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Tool execution result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "output": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/tools/aleph_repl_eval": {
+      "post": {
+        "operationId": "aleph_repl_eval",
+        "summary": "Evaluate a sequence of ALEPH REPL lines (decls, let bindings, expressions, :check, :infer) in an isolated session.",
+        "description": "Evaluate a sequence of ALEPH REPL lines (decls, let bindings, expressions, :check, :infer) in an isolated session.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "lines": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "Ordered REPL input lines to evaluate."
+                  }
+                },
+                "required": [
+                  "lines"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Tool execution result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "output": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/tools/aleph_lsp_hover": {
+      "post": {
+        "operationId": "aleph_lsp_hover",
+        "summary": "Return Markdown hover information (signature, inferred static effects, pre/post & inferred contracts, struct fields, enu",
+        "description": "Return Markdown hover information (signature, inferred static effects, pre/post & inferred contracts, struct fields, enum variants) at 0-based (line, col).",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "code": {
+                    "type": "string",
+                    "description": "ALEPH (.al) source text."
+                  },
+                  "line": {
+                    "type": "integer",
+                    "description": "0-based line index."
+                  },
+                  "col": {
+                    "type": "integer",
+                    "description": "0-based character column."
+                  }
+                },
+                "required": [
+                  "code",
+                  "line",
+                  "col"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Tool execution result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "output": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/tools/aleph_grammar": {
+      "post": {
+        "operationId": "aleph_grammar",
+        "summary": "Return the compact ALEPH v0.8.0 Grammar & Capability Card sized to fit cleanly in an AI agent context window.",
+        "description": "Return the compact ALEPH v0.8.0 Grammar & Capability Card sized to fit cleanly in an AI agent context window.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {},
+                "required": []
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Tool execution result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "output": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
     }
   }
 }

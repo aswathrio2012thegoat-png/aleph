@@ -349,5 +349,82 @@
       "properties": {},
       "required": []
     }
+  },
+  {
+    "name": "aleph_effects",
+    "description": "Infer static transitive effects (pure, io, fs, net, conc, mut, hole) for every function and optionally enforce purity via require_pure (emits E218 on violations).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "description": "ALEPH (.al) source code to analyze."
+        },
+        "require_pure": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Optional list of function names that must be pure."
+        }
+      },
+      "required": [
+        "code"
+      ]
+    }
+  },
+  {
+    "name": "aleph_repl_eval",
+    "description": "Evaluate a sequence of ALEPH REPL lines (decls, let bindings, expressions, :check, :infer) in an isolated session.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "lines": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Ordered REPL input lines to evaluate."
+        }
+      },
+      "required": [
+        "lines"
+      ]
+    }
+  },
+  {
+    "name": "aleph_lsp_hover",
+    "description": "Return Markdown hover information (signature, inferred static effects, pre/post & inferred contracts, struct fields, enum variants) at 0-based (line, col).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "description": "ALEPH (.al) source text."
+        },
+        "line": {
+          "type": "integer",
+          "description": "0-based line index."
+        },
+        "col": {
+          "type": "integer",
+          "description": "0-based character column."
+        }
+      },
+      "required": [
+        "code",
+        "line",
+        "col"
+      ]
+    }
+  },
+  {
+    "name": "aleph_grammar",
+    "description": "Return the compact ALEPH v0.8.0 Grammar & Capability Card sized to fit cleanly in an AI agent context window.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "required": []
+    }
   }
 ]
