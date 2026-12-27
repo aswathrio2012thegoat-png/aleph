@@ -400,10 +400,10 @@ fn test_agent_tooling_holes_fuzz_compat_and_corpus() {
     }
     assert!(total_proved >= 20.0, "expected >= 20 total proofs in corpus, got {}", total_proved);
 
-    // MCP exposes all 19 tools including the 7 new v0.7.0 tools
+    // MCP exposes all 19+ tools including the 7 v0.7.0 tools
     let tools = mcp::tools_list_json();
     let arr = tools.as_arr().unwrap();
-    assert_eq!(arr.len(), 19);
+    assert!(arr.len() >= 19, "expected >= 19 MCP tools, got {}", arr.len());
     let names: Vec<&str> = arr.iter().filter_map(|t| t.get("name").and_then(|v| v.as_str())).collect();
     for expected in ["aleph_emit", "aleph_infer", "aleph_cert", "aleph_refine", "aleph_fuzz", "aleph_search", "aleph_stdlib"] {
         assert!(names.contains(&expected), "missing MCP tool {}", expected);

@@ -3,6 +3,7 @@ mod agent;
 mod ast;
 mod codegen;
 mod domains;
+mod effects;
 mod ir;
 mod json;
 mod lexer;
@@ -76,6 +77,10 @@ fn main() {
     let res = match cmd {
         "info" | "version" | "--version" | "-v" => cmd_info(),
         "audit" => cmd_audit(),
+        "spec" | "grammar" => {
+            out_str(effects::GRAMMAR_CARD_V08);
+            Ok(())
+        }
         "help" | "--help" | "-h" => {
             print_usage();
             Ok(())
@@ -83,6 +88,12 @@ fn main() {
         "mcp" => cmd_mcp(&args[2..]),
         "repl" => repl_lsp::run_repl(),
         "lsp" => repl_lsp::run_lsp_stdio(),
+        "effects" => require_file(&args, 2).and_then(|f| {
+            let pure_req = find_opt(&args, "--require-pure")
+                .map(|s| s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect::<Vec<_>>())
+                .unwrap_or_default();
+            cmd_effects(&f, json_mode, &pure_req)
+        }),
         "check" => require_file(&args, 2).and_then(|f| cmd_check(&f, false, allow_unproved, json_mode)),
         "prove" => require_file(&args, 2).and_then(|f| cmd_check(&f, true, allow_unproved, json_mode)),
         "emit" => cmd_emit(&args[2..]),
@@ -130,20 +141,54 @@ fn main() {
     }
 }
 
+fn cmd_effects(path: &str, json_mode: bool, require_pure: &[String]) -> Result<(), String> {
+    let (_src, prog) = read_parse(path)?;
+    let map = effects::infer_effects(&prog);
+    let diags = effects::check_require_pure(&prog, require_pure);
+    if json_mode {
+        let dj: Vec<json::Json> = diags
+            .iter()
+            .map(|d| json::Json::obj(vec![("code", json::Json::s(d.code)), ("message", json::Json::s(&d.message))]))
+            .collect();
+        out_line(
+            &json::Json::obj(vec![
+                ("ok", json::Json::Bool(diags.is_empty())),
+                ("effects", effects::effects_to_json(&prog)),
+                ("violations", json::Json::Arr(dj)),
+            ])
+            .stringify(),
+        );
+    } else {
+        for (name, eff) in &map {
+            out_line(&format!("  {:<20} [{}]", name, eff.format()));
+        }
+        for d in &diags {
+            let _ = writeln!(io::stderr(), "{}", d);
+        }
+    }
+    if !diags.is_empty() {
+        Err(format!("purity check failed: {} violation(s)", diags.len()))
+    } else {
+        Ok(())
+    }
+}
+
 fn print_usage() {
     out_line(
         "Aleph v0.7.0 — AI-Native Computational Language & Universal AI-Agent Plugin
 Usage:
-  aleph mcp     [--tools-json]           Start MCP stdio JSON-RPC 2.0 server (19 tools)
+  aleph mcp     [--tools-json]           Start MCP stdio JSON-RPC 2.0 server (23 tools)
   aleph repl                             Interactive REPL (decls, let bindings, :check, :infer)
   aleph lsp                              Start stdio LSP server (diagnostics, hover, symbols)
+  aleph spec                             Print compact v0.8.0 Grammar & Capability Card
+  aleph effects <file.al> [--json] [--require-pure fn1,fn2]  Static transitive effect analysis
   aleph check   <file.al> [--json] [--allow-unproved]  Parallel type/unit/proof verification
   aleph prove   <file.al> [--json] [--allow-unproved]  Detailed formal proof obligations
   aleph emit    <c|rust|wasm|wat|python|ts> <file.al> [-o out]  Multi-target codegen
   aleph infer   <file.al> [--json]       Infer missing postconditions & loop invariants
   aleph cert    <file.al> [-o out.json]  Emit tamper-evident @ALEPH-CERT-1 proof certificate
   aleph cert-verify <cert.json> [src.al] Independently verify @ALEPH-CERT-1 certificate
-  aleph refine  <file.al>                One-shot prove + infer + distill + pack + cert JSON
+  aleph refine  <file.al>                One-shot prove + infer + effects + distill + pack + cert JSON
   aleph fuzz    <file.al> [--iters N] [--fn name]  Refinement-aware property fuzz testing
   aleph search  <query>                  Sandboxed project code search (ALEPH_FS_ROOT)
   aleph compat  <file> [-o out.al]       Lower Python/Unicode-math notation to core ALEPH
@@ -172,7 +217,7 @@ fn cmd_info() -> Result<(), String> {
     let mb_dec = bytes as f64 / 1_000_000.0;
     out_line(&format!("Aleph v{} (Math + Logic + Stdlib + Codegen + Certs + Sculta-Pipe CAD + MCP)", mcp::SERVER_VERSION));
     out_line(&format!("  Binary size   : {} bytes ({:.1} KiB / {:.3} MiB / {:.3} MB decimal) / 10.00 MB core target — zero external deps", bytes, kib, mib, mb_dec));
-    out_line("  MCP server    : `aleph mcp` (stdio JSON-RPC 2.0, 19 tools, 3 resources, 2 prompts)");
+    out_line("  MCP server    : `aleph mcp` (stdio JSON-RPC 2.0, 23 tools, 4 resources, 2 prompts)");
     out_line(&format!("  Math Engine   : {} modules (foundational, algebra, geometry, calculus, prob_stats, discrete_adv, applied)", math::engine_domains().len()));
     out_line(&format!("  Logic Engine  : {} modules (propositional/DPLL, fol/Horn/CSP/STLC, temporal_modal LTL/Kripke, DPLL(T) bridge)", logic::engine_domains().len()));
     out_line(&format!("  Stdlib kits   : {} domains (cbor, msgpack, proto, db, spatial, persistent, cache, ml, concurrency, net, fs, pkg)", stdlib::stdlib_domains().len()));
@@ -969,7 +1014,7 @@ fn cmd_audit() -> Result<(), String> {
     out_line(&format!("  Binary size   : {} bytes ({:.2} KiB / {:.3} MiB / {:.3} MB decimal)", bytes, bytes as f64 / 1024.0, mib, mb_dec));
     out_line(&format!("  Core target   : {:.2} MB -> {} ({:.1}% of budget used)", target_mb, if mb_dec < target_mb { "PASS" } else { "OVER" }, 100.0 * mb_dec / target_mb));
     out_line("  Dependencies  : 0 external crates (pure Rust std)");
-    out_line("  MCP Plugin    : `aleph mcp` (JSON-RPC 2.0 stdio, 19 tools, 3 resources, 2 prompts)");
+    out_line("  MCP Plugin    : `aleph mcp` (JSON-RPC 2.0 stdio, 23 tools, 4 resources, 2 prompts)");
     out_line(&format!("  Math modules  : {}", math::engine_domains().len()));
     for (n, d) in math::engine_domains() {
         out_line(&format!("    - {:<13}: {}", n, d));

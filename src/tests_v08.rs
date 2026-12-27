@@ -676,4 +676,101 @@ fn v08_phase4_repl_and_lsp() {
     assert_eq!(state.exit_code, Some(0));
 }
 
+#[test]
+fn v08_phase5_effects_holes_lsp_grammar_and_mcp() {
+    use crate::agent;
+    use crate::effects;
+    use crate::json::{parse_json, Json};
+    use crate::mcp;
+    use crate::repl_lsp;
+
+    let src = r#"
+fn pure_sum(n: int[1..10]) -> int {
+  let mut s = 0
+  for i in 0..n {
+    s = s + i
+  }
+  return s
+}
+
+fn leaf_fs() -> Result<str, str> {
+  return fs_read("data.txt")
+}
+
+fn caller_fs() -> Result<str, str> {
+  return leaf_fs()
+}
+
+fn emit_out(x: int) {
+  out pure_sum(x)
+}
+
+fn with_hole(flag: bool) -> int {
+  return match flag {
+    true => hole("then_branch"),
+    false => 0,
+  }
+}
+"#;
+    let prog = parse(src).unwrap();
+    let effs = effects::infer_effects(&prog);
+    assert!(effs["pure_sum"].is_pure(), "pure_sum={:?}", effs["pure_sum"]);
+    assert_eq!(effs["leaf_fs"].names(), vec!["fs"]);
+    assert_eq!(effs["caller_fs"].names(), vec!["fs"], "transitive fs propagation failed");
+    assert_eq!(effs["emit_out"].names(), vec!["io"]);
+    assert_eq!(effs["with_hole"].names(), vec!["hole"]);
+
+    // --require-pure enforcement emits E218 for impure functions and passes pure ones
+    assert!(effects::check_require_pure(&prog, &["pure_sum".into()]).is_empty());
+    let viols = effects::check_require_pure(&prog, &["caller_fs".into()]);
+    assert_eq!(viols.len(), 1);
+    assert_eq!(viols[0].code, "E218");
+    assert!(viols[0].message.contains("fs"));
+
+    // Hole scanning now enters match arms, structs, tuples, maps, and records fn_ret context
+    let holes = agent::find_holes(&prog);
+    assert_eq!(holes.len(), 1);
+    assert_eq!(holes[0].get("name").unwrap().as_str(), Some("then_branch"));
+    assert_eq!(holes[0].get("fn_ret").unwrap().as_str(), Some("int"));
+
+    // LSP hover shows inferred static effects and inferred postconditions
+    let hov_src = "fn inc(x: int) -> int {\n  x + 1\n}\nfn loud(x: int) {\n  out inc(x)\n}\n";
+    let md_inc = repl_lsp::lsp_hover_markdown(hov_src, 0, 3).unwrap();
+    assert!(md_inc.contains("effects: pure") && md_inc.contains("inferred post: result > x"), "md={}", md_inc);
+    let md_loud = repl_lsp::lsp_hover_markdown(hov_src, 3, 3).unwrap();
+    assert!(md_loud.contains("effects: io"), "md={}", md_loud);
+
+    // MCP exposes 23 tools + aleph://spec/grammar resource + working new tool handlers
+    let tools = mcp::tools_list_json();
+    assert_eq!(tools.as_arr().unwrap().len(), 23);
+
+    let (eff_out, eff_err) = mcp::dispatch_tool(
+        "aleph_effects",
+        &Json::obj(vec![
+            ("code", Json::s(src)),
+            ("require_pure", Json::Arr(vec![Json::s("caller_fs")])),
+        ]),
+    );
+    assert!(eff_err && eff_out.contains("E218"), "eff_out={}", eff_out);
+
+    let (repl_out, repl_err) = mcp::dispatch_tool(
+        "aleph_repl_eval",
+        &Json::obj(vec![("lines", Json::Arr(vec![Json::s("let x = 20"), Json::s("x + 22")]))]),
+    );
+    assert!(!repl_err && repl_out.contains("42"), "repl_out={}", repl_out);
+
+    let (hv_out, hv_err) = mcp::dispatch_tool(
+        "aleph_lsp_hover",
+        &Json::obj(vec![("code", Json::s(hov_src)), ("line", Json::Num(0.0)), ("col", Json::Num(3.0))]),
+    );
+    assert!(!hv_err && hv_out.contains("effects: pure"), "hv_out={}", hv_out);
+
+    let (gr_out, gr_err) = mcp::dispatch_tool("aleph_grammar", &Json::obj(vec![]));
+    assert!(!gr_err && gr_out.contains("ALEPH v0.8.0") && gr_out.len() < 4096);
+
+    let res = parse_json(&mcp::handle_jsonrpc_line(r#"{"jsonrpc":"2.0","id":9,"method":"resources/read","params":{"uri":"aleph://spec/grammar"}}"#).unwrap()).unwrap();
+    assert!(res.get("result").unwrap().get("contents").unwrap().as_arr().unwrap()[0].get("text").unwrap().as_str().unwrap().contains("E214"));
+}
+
+
 

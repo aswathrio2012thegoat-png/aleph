@@ -473,20 +473,36 @@ fn hover_in_block(b: &Block, name: &str) -> Option<String> {
     None
 }
 
+pub fn format_type_public(t: &TypeExpr) -> String {
+    format_type_expr(t)
+}
+
+pub fn lsp_hover_markdown(src: &str, line0: usize, col0: usize) -> Option<String> {
+    hover_info(src, line0, col0)
+}
+
 fn hover_info(src: &str, line0: usize, col0: usize) -> Option<String> {
     let word = word_at(src, line0, col0)?;
     let prog = parse(src).ok()?;
+    let effects = crate::effects::infer_effects(&prog);
+    let inferred = prover_ext::infer_contracts(&prog);
     for item in &prog.items {
         match item {
             Item::Fn(f) if f.name == word => {
                 let ps: Vec<String> = f.params.iter().map(|p| format!("{}: {}", p.name, format_type_expr(&p.ty))).collect();
                 let ret = f.ret.as_ref().map(|r| format!(" -> {}", format_type_expr(r))).unwrap_or_default();
                 let mut doc = format!("```aleph\nfn {}({}){}\n```", f.name, ps.join(", "), ret);
+                if let Some(eff) = effects.get(&f.name) {
+                    doc.push_str(&format!("\n- `effects: {}`", eff.format()));
+                }
                 for pre in &f.pres {
                     doc.push_str(&format!("\n- `pre {}`", format_expr_str(pre)));
                 }
                 for post in &f.posts {
                     doc.push_str(&format!("\n- `post {}`", format_expr_str(post)));
+                }
+                for ic in inferred.iter().filter(|c| c.target == f.name && c.kind == "post") {
+                    doc.push_str(&format!("\n- `inferred post: {}` ({})", ic.formula, ic.method));
                 }
                 return Some(doc);
             }

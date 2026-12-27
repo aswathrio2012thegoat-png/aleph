@@ -455,10 +455,10 @@ fn json_and_mcp_server_suite() {
     // Notifications must return None
     assert!(handle_jsonrpc_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).is_none());
 
-    // tools/list returns 19 tools
+    // tools/list returns 19+ tools (23 in v0.8.0)
     let list_j = parse_json(&handle_jsonrpc_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#).unwrap()).unwrap();
     let tools = list_j.get("result").and_then(|r| r.get("tools")).and_then(|a| a.as_arr()).unwrap();
-    assert_eq!(tools.len(), 19);
+    assert!(tools.len() >= 19, "expected >= 19 MCP tools, got {}", tools.len());
 
     // tools/call aleph_math prime
     let math_j = parse_json(

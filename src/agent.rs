@@ -50,6 +50,7 @@ pub fn report_to_json(src: &str, report: &VerificationReport, prog: Option<&Prog
         .collect();
     let proofs: Vec<Json> = report.proofs.iter().map(counterexample_json).collect();
     let holes: Vec<Json> = prog.map(find_holes).unwrap_or_default();
+    let effects = prog.map(crate::effects::effects_to_json).unwrap_or_else(|| Json::obj(vec![]));
     let ok = !report.has_errors() && report.unproved_count() == 0 && holes.is_empty();
     Json::obj(vec![
         ("ok", Json::Bool(ok)),
@@ -57,6 +58,7 @@ pub fn report_to_json(src: &str, report: &VerificationReport, prog: Option<&Prog
         ("proved", Json::Num(report.proved_count() as f64)),
         ("refuted", Json::Num(report.refuted_count() as f64)),
         ("unproved", Json::Num(report.unproved_count() as f64)),
+        ("effects", effects),
         ("diagnostics", Json::Arr(diags)),
         ("proofs", Json::Arr(proofs)),
         ("holes", Json::Arr(holes)),
@@ -74,6 +76,13 @@ fn repair_hint_for_code(code: &str) -> &'static str {
         "E211" => "Eliminate mutual recursion cycle or convert to iterative `while`/`for` loop.",
         "E212" => "Do not concatenate `str` with non-`str` values via `+`.",
         "E213" => "Ensure constant list index `i` satisfies `0 <= i < len(list)`.",
+        "E214" => "Make `match` exhaustive by covering every enum variant / boolean branch or adding a wildcard `_ => ...` arm.",
+        "E215" => "Use `?` only inside functions returning `Option<T>` or `Result<T, E>` matching the propagated error type.",
+        "E216" | "E217" => "Supply all required struct fields with matching types and units; remove unknown fields.",
+        "E218" => "Remove impure builtins/calls (`out`, `fs_*`, `http_*`, `ws_*`, `chan_*`, `db_insert`, `hole`) from functions required to be pure.",
+        "E301" => "Break the circular `import` cycle by extracting shared types into a third module.",
+        "E302" => "Use a relative `import` path that stays strictly inside the project root (no `..` or symlink escape).",
+        "E303" => "Ensure the imported `.al` module file exists relative to the importing file.",
         _ => "Inspect the reported span and adjust types, units, or preconditions.",
     }
 }
@@ -83,39 +92,40 @@ pub fn find_holes(prog: &Program) -> Vec<Json> {
     let mut out = Vec::new();
     for it in &prog.items {
         if let Item::Fn(f) = it {
-            scan_block_holes(&f.name, &f.body, &mut out);
+            let ret_ctx = f.ret.as_ref().map(|r| crate::repl_lsp::format_type_public(r)).unwrap_or_else(|| "()".into());
+            scan_block_holes(&f.name, &ret_ctx, &f.body, &mut out);
         }
     }
     out
 }
 
-fn scan_block_holes(owner: &str, b: &Block, out: &mut Vec<Json>) {
+fn scan_block_holes(owner: &str, ret_ctx: &str, b: &Block, out: &mut Vec<Json>) {
     for s in &b.stmts {
         match s {
-            Stmt::Let(l) => scan_expr_holes(owner, &l.init, out),
+            Stmt::Let(l) => scan_expr_holes(owner, ret_ctx, &l.init, out),
             Stmt::Assign { index, value, .. } => {
-                if let Some(i) = index { scan_expr_holes(owner, i, out); }
-                scan_expr_holes(owner, value, out);
+                if let Some(i) = index { scan_expr_holes(owner, ret_ctx, i, out); }
+                scan_expr_holes(owner, ret_ctx, value, out);
             }
-            Stmt::Return { value: Some(v), .. } | Stmt::Out { value: v, .. } => scan_expr_holes(owner, v, out),
-            Stmt::Assert { cond, .. } => scan_expr_holes(owner, cond, out),
+            Stmt::Return { value: Some(v), .. } | Stmt::Out { value: v, .. } => scan_expr_holes(owner, ret_ctx, v, out),
+            Stmt::Assert { cond, .. } => scan_expr_holes(owner, ret_ctx, cond, out),
             Stmt::For { start, end, body, .. } => {
-                scan_expr_holes(owner, start, out);
-                scan_expr_holes(owner, end, out);
-                scan_block_holes(owner, body, out);
+                scan_expr_holes(owner, ret_ctx, start, out);
+                scan_expr_holes(owner, ret_ctx, end, out);
+                scan_block_holes(owner, ret_ctx, body, out);
             }
             Stmt::While { cond, body, .. } => {
-                scan_expr_holes(owner, cond, out);
-                scan_block_holes(owner, body, out);
+                scan_expr_holes(owner, ret_ctx, cond, out);
+                scan_block_holes(owner, ret_ctx, body, out);
             }
-            Stmt::Expr { expr, .. } => scan_expr_holes(owner, expr, out),
+            Stmt::Expr { expr, .. } => scan_expr_holes(owner, ret_ctx, expr, out),
             _ => {}
         }
     }
-    if let Some(t) = &b.tail { scan_expr_holes(owner, t, out); }
+    if let Some(t) = &b.tail { scan_expr_holes(owner, ret_ctx, t, out); }
 }
 
-fn scan_expr_holes(owner: &str, e: &Expr, out: &mut Vec<Json>) {
+fn scan_expr_holes(owner: &str, ret_ctx: &str, e: &Expr, out: &mut Vec<Json>) {
     match &e.kind {
         ExprKind::NamedCall { name, args } if name == "hole" => {
             let label = args.first().and_then(|a| match &a.value.kind {
@@ -124,38 +134,55 @@ fn scan_expr_holes(owner: &str, e: &Expr, out: &mut Vec<Json>) {
             }).unwrap_or_else(|| "unnamed".into());
             out.push(Json::obj(vec![
                 ("fn", Json::s(owner)),
+                ("fn_ret", Json::s(ret_ctx)),
                 ("name", Json::s(label)),
                 ("line", Json::Num(e.span.line as f64)),
                 ("col", Json::Num(e.span.col as f64)),
-                ("hint", Json::s("Replace `hole(...)` with a verified expression matching the enclosing type and unit.")),
+                ("hint", Json::s(format!("Replace `hole(...)` in `{}` (returns `{}`) with a verified expression matching the enclosing type and unit.", owner, ret_ctx))),
             ]));
         }
-        ExprKind::NamedCall { args, .. } => { for a in args { scan_expr_holes(owner, &a.value, out); } }
-        ExprKind::Unary { expr, .. } => scan_expr_holes(owner, expr, out),
+        ExprKind::NamedCall { args, .. } => { for a in args { scan_expr_holes(owner, ret_ctx, &a.value, out); } }
+        ExprKind::Unary { expr, .. } | ExprKind::Try(expr) => scan_expr_holes(owner, ret_ctx, expr, out),
         ExprKind::Binary { lhs, rhs, .. } | ExprKind::Range(lhs, rhs) | ExprKind::RangeInclusive(lhs, rhs) => {
-            scan_expr_holes(owner, lhs, out);
-            scan_expr_holes(owner, rhs, out);
+            scan_expr_holes(owner, ret_ctx, lhs, out);
+            scan_expr_holes(owner, ret_ctx, rhs, out);
         }
-        ExprKind::List(es) => { for x in es { scan_expr_holes(owner, x, out); } }
+        ExprKind::List(es) | ExprKind::Tuple(es) => { for x in es { scan_expr_holes(owner, ret_ctx, x, out); } }
+        ExprKind::Map(entries) => {
+            for (k, v) in entries {
+                scan_expr_holes(owner, ret_ctx, k, out);
+                scan_expr_holes(owner, ret_ctx, v, out);
+            }
+        }
+        ExprKind::StructInit { fields, .. } => { for (_, v) in fields { scan_expr_holes(owner, ret_ctx, v, out); } }
+        ExprKind::VariantInit { args, .. } => { for a in args { scan_expr_holes(owner, ret_ctx, a, out); } }
+        ExprKind::Field { target, .. } => scan_expr_holes(owner, ret_ctx, target, out),
         ExprKind::Index { target, index } => {
-            scan_expr_holes(owner, target, out);
-            scan_expr_holes(owner, index, out);
+            scan_expr_holes(owner, ret_ctx, target, out);
+            scan_expr_holes(owner, ret_ctx, index, out);
         }
         ExprKind::If { cond, then_br, else_br } => {
-            scan_expr_holes(owner, cond, out);
-            scan_block_holes(owner, then_br, out);
-            if let Some(el) = else_br { scan_block_holes(owner, el, out); }
+            scan_expr_holes(owner, ret_ctx, cond, out);
+            scan_block_holes(owner, ret_ctx, then_br, out);
+            if let Some(el) = else_br { scan_block_holes(owner, ret_ctx, el, out); }
         }
-        ExprKind::Block(b) => scan_block_holes(owner, b, out),
+        ExprKind::Match { scrutinee, arms } => {
+            scan_expr_holes(owner, ret_ctx, scrutinee, out);
+            for arm in arms {
+                scan_expr_holes(owner, ret_ctx, &arm.body, out);
+            }
+        }
+        ExprKind::Block(b) => scan_block_holes(owner, ret_ctx, b, out),
         _ => {}
     }
 }
 
-/// One-shot agent refinement loop: parse -> parallel prove -> infer -> distill -> pack -> cert.
+/// One-shot agent refinement loop: parse -> parallel prove -> infer -> effects -> distill -> pack -> cert.
 pub fn refine_pipeline(src: &str) -> Result<Json, String> {
     let prog = parse(src).map_err(|d| d.to_string())?;
     let report = verify_program_parallel(&prog);
     let inferred = infer_contracts(&prog);
+    let effects = crate::effects::effects_to_json(&prog);
     let distilled = distill_program(&prog, src);
     let dist_src = format_program(&distilled.distilled);
     let packed = pack_ai(&distilled.distilled);
@@ -175,6 +202,7 @@ pub fn refine_pipeline(src: &str) -> Result<Json, String> {
 
     Ok(Json::obj(vec![
         ("verification", report_to_json(src, &report, Some(&prog))),
+        ("effects", effects),
         ("inferred_contracts", Json::Arr(inf_json)),
         ("distilled_code", Json::s(&dist_src)),
         ("packed_alc1", Json::s(&packed)),

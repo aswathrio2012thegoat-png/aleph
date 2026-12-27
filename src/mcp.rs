@@ -247,6 +247,37 @@ pub fn tools_list_json() -> Json {
             vec![],
             vec![],
         ),
+        tool(
+            "aleph_effects",
+            "Infer static transitive effects (pure, io, fs, net, conc, mut, hole) for every function and optionally enforce purity via require_pure (emits E218 on violations).",
+            vec![
+                ("code", prop_str("ALEPH (.al) source code to analyze.")),
+                ("require_pure", prop_arr_str("Optional list of function names that must be pure.")),
+            ],
+            vec!["code"],
+        ),
+        tool(
+            "aleph_repl_eval",
+            "Evaluate a sequence of ALEPH REPL lines (decls, let bindings, expressions, :check, :infer) in an isolated session.",
+            vec![("lines", prop_arr_str("Ordered REPL input lines to evaluate."))],
+            vec!["lines"],
+        ),
+        tool(
+            "aleph_lsp_hover",
+            "Return Markdown hover information (signature, inferred static effects, pre/post & inferred contracts, struct fields, enum variants) at 0-based (line, col).",
+            vec![
+                ("code", prop_str("ALEPH (.al) source text.")),
+                ("line", prop_int("0-based line index.")),
+                ("col", prop_int("0-based character column.")),
+            ],
+            vec!["code", "line", "col"],
+        ),
+        tool(
+            "aleph_grammar",
+            "Return the compact ALEPH v0.8.0 Grammar & Capability Card sized to fit cleanly in an AI agent context window.",
+            vec![],
+            vec![],
+        ),
     ])
 }
 
@@ -328,7 +359,7 @@ fn handle_single_rpc(req: Json) -> Option<Json> {
                     ("serverInfo", Json::obj(vec![("name", Json::s(SERVER_NAME)), ("version", Json::s(SERVER_VERSION))])),
                     (
                         "instructions",
-                        Json::s("ALEPH v0.7.0 AI-native language, parallel hyper-math prover, @ALEPH-CERT-1 proof certs, pure-Rust Math/Logic/Stdlib engines, multi-target emit (C/Rust/WASM/WAT/Python/TS), IR1 optimizer, @ALC1 codec, and Sculta-Pipe CAD toolset (19 MCP tools, zero external deps)."),
+                        Json::s("ALEPH v0.8.0 AI-native language: struct/enum/match/Option/Result/?/modules, static transitive effects, parallel hyper-math prover, @ALEPH-CERT-1 certs, 12 VM-wired stdlib domains, multi-target emit (C/Rust/WASM/WAT/Python/TS), IR1, @ALC1, REPL/LSP, Sculta-Pipe CAD (23 MCP tools, zero external deps)."),
                     ),
                 ]),
             )
@@ -358,6 +389,11 @@ fn handle_single_rpc(req: Json) -> Option<Json> {
                         ("mimeType", Json::s("text/markdown")),
                     ]),
                     Json::obj(vec![
+                        ("uri", Json::s("aleph://spec/grammar")),
+                        ("name", Json::s("ALEPH v0.8.0 Compact Grammar Card")),
+                        ("mimeType", Json::s("text/markdown")),
+                    ]),
+                    Json::obj(vec![
                         ("uri", Json::s(IR1_SPEC_URI)),
                         ("name", Json::s("ALEPH Universal IR1 Spec")),
                         ("mimeType", Json::s("text/markdown")),
@@ -374,6 +410,7 @@ fn handle_single_rpc(req: Json) -> Option<Json> {
             let uri = params.get("uri").and_then(|v| v.as_str()).unwrap_or("");
             let content = match uri {
                 LANGUAGE_SPEC_URI => Some((LANGUAGE_SPEC_TEXT.to_string(), "text/markdown")),
+                "aleph://spec/grammar" => Some((crate::effects::GRAMMAR_CARD_V08.to_string(), "text/markdown")),
                 IR1_SPEC_URI => Some((IR1_SPEC_TEXT.to_string(), "text/markdown")),
                 AUDIT_URI => Some((audit_text(), "text/plain")),
                 _ => None,
@@ -570,7 +607,7 @@ fn audit_text() -> String {
     for (n, d) in stdlib::stdlib_domains() {
         out.push_str(&format!("  - {:<12}: {}\n", n, d));
     }
-    out.push_str(&format!("Emit targets: c, rust, wasm, wat, python, ts | Certs: @ALEPH-CERT-1\nShared IR: {} | AI codec: @ALC1 | MCP server: stdio JSON-RPC 2.0 (19 tools)", ir::IR_VERSION));
+    out.push_str(&format!("Emit targets: c, rust, wasm, wat, python, ts | Certs: @ALEPH-CERT-1\nShared IR: {} | AI codec: @ALC1 | MCP server: stdio JSON-RPC 2.0 (23 tools)", ir::IR_VERSION));
     out
 }
 
@@ -716,6 +753,49 @@ fn exec_tool(name: &str, args: &Json) -> Result<String, String> {
             let max_hits = args.get("max_hits").and_then(|v| v.as_f64()).map(|x| x.max(1.0) as usize).unwrap_or(50);
             Ok(agent::project_search(query, max_hits)?.stringify())
         }
+        "aleph_effects" => {
+            let code = req_str(args, "code")?;
+            let prog = parser::parse(code).map_err(|d| d.to_string())?;
+            let require_pure: Vec<String> = args
+                .get("require_pure")
+                .and_then(|v| v.as_arr())
+                .map(|xs| xs.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                .unwrap_or_default();
+            let viols = crate::effects::check_require_pure(&prog, &require_pure);
+            let vj: Vec<Json> = viols
+                .iter()
+                .map(|d| Json::obj(vec![("code", Json::s(d.code)), ("message", Json::s(&d.message))]))
+                .collect();
+            let body = Json::obj(vec![
+                ("ok", Json::Bool(viols.is_empty())),
+                ("effects", crate::effects::effects_to_json(&prog)),
+                ("violations", Json::Arr(vj)),
+            ])
+            .stringify();
+            if viols.is_empty() { Ok(body) } else { Err(body) }
+        }
+        "aleph_repl_eval" => {
+            let lines: Vec<String> = args
+                .get("lines")
+                .and_then(|v| v.as_arr())
+                .ok_or_else(|| "missing array argument 'lines'".to_string())?
+                .iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect();
+            let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+            let out = crate::repl_lsp::eval_repl_lines(&refs);
+            Ok(Json::obj(vec![("outputs", Json::Arr(out.into_iter().map(Json::s).collect()))]).stringify())
+        }
+        "aleph_lsp_hover" => {
+            let code = req_str(args, "code")?;
+            let line0 = args.get("line").and_then(|v| v.as_f64()).map(|n| n.max(0.0) as usize).unwrap_or(0);
+            let col0 = args.get("col").and_then(|v| v.as_f64()).map(|n| n.max(0.0) as usize).unwrap_or(0);
+            match crate::repl_lsp::lsp_hover_markdown(code, line0, col0) {
+                Some(md) => Ok(md),
+                None => Ok("no hover symbol at position".into()),
+            }
+        }
+        "aleph_grammar" => Ok(crate::effects::GRAMMAR_CARD_V08.to_string()),
         "aleph_stdlib" => {
             let op = req_str(args, "op")?;
             let str_args: Vec<String> = args
