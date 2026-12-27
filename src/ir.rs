@@ -60,6 +60,7 @@ pub struct IrFn {
     pub posts: Vec<IrNode>,
     pub decreases: Option<IrNode>,
     pub deps: Vec<String>,
+    pub effects: Vec<String>,
     pub body: IrNode,
 }
 
@@ -120,11 +121,12 @@ pub enum IrNode {
 // ─────────────────────────── AST -> IR1 Lowering ─────────────────────────
 
 pub fn lower_program(prog: &Program) -> IrProgram {
-    let items = prog.items.iter().map(lower_item).collect();
+    let effs = crate::effects::infer_effects(prog);
+    let items = prog.items.iter().map(|it| lower_item(it, &effs)).collect();
     IrProgram { version: IR_VERSION.into(), items }
 }
 
-fn lower_item(item: &Item) -> IrItem {
+fn lower_item(item: &Item, effs: &BTreeMap<String, crate::effects::EffectSet>) -> IrItem {
     match item {
         Item::TypeAlias(t) => IrItem::TypeAlias { name: t.name.clone(), ty: lower_type(&t.ty) },
         Item::GlobalLet(l) => IrItem::Global {
@@ -138,6 +140,10 @@ fn lower_item(item: &Item) -> IrItem {
             let body = lower_block(&f.body);
             let mut dep_set = BTreeSet::new();
             collect_calls(&body, &mut dep_set);
+            let effects = effs
+                .get(&f.name)
+                .map(|e| e.names().into_iter().map(str::to_string).collect())
+                .unwrap_or_else(|| vec!["pure".into()]);
             IrItem::Fn(IrFn {
                 is_pub: f.is_pub,
                 is_out: f.is_out,
@@ -148,6 +154,7 @@ fn lower_item(item: &Item) -> IrItem {
                 posts: f.posts.iter().map(lower_expr).collect(),
                 decreases: f.decreases.as_ref().map(lower_expr),
                 deps: dep_set.into_iter().collect(),
+                effects,
                 body,
             })
         }
@@ -369,7 +376,7 @@ fn lower_expr(e: &Expr) -> IrNode {
         ExprKind::Match { scrutinee, arms } => IrNode::Call {
             name: "__match".into(),
             args: std::iter::once((None, lower_expr(scrutinee)))
-                .chain(arms.iter().map(|a| (Some("_arm".into()), lower_expr(&a.body))))
+                .chain(arms.iter().map(|a| (Some(format!("arm:{}", crate::printer::format_pattern_str(&a.pat))), lower_expr(&a.body))))
                 .collect(),
         },
         ExprKind::NamedCall { name, args } => IrNode::Call {
@@ -858,8 +865,9 @@ pub fn emit_compact(prog: &IrProgram) -> String {
             ),
             IrItem::Fn(f) => {
                 let deps: Vec<String> = f.deps.iter().map(|d| q(d)).collect();
+                let effs: Vec<String> = f.effects.iter().map(|e| q(e)).collect();
                 format!(
-                    "(fn {} {} {} {} {} {} {} {} ({}) {})",
+                    "(fn {} {} {} {} {} {} {} {} ({}) {} ({}))",
                     if f.is_pub { 1 } else { 0 },
                     if f.is_out { 1 } else { 0 },
                     q(&f.name),
@@ -869,7 +877,8 @@ pub fn emit_compact(prog: &IrProgram) -> String {
                     emit_nodes(&f.posts),
                     f.decreases.as_ref().map(emit_node).unwrap_or_else(|| "_".into()),
                     deps.join(" "),
-                    emit_node(&f.body)
+                    emit_node(&f.body),
+                    effs.join(" ")
                 )
             }
             IrItem::Prove(p) => format!(
@@ -1131,6 +1140,11 @@ pub fn parse_compact(src: &str) -> Result<IrProgram, String> {
                 decreases: dec_opt_node(&xs[8])?.map(|b| *b),
                 deps: as_list(&xs[9])?.iter().map(as_str).collect::<Result<Vec<_>, _>>()?,
                 body: dec_node(&xs[10])?,
+                effects: if xs.len() > 11 {
+                    as_list(&xs[11])?.iter().map(as_str).collect::<Result<Vec<_>, _>>()?
+                } else {
+                    vec![]
+                },
             })),
             "prove" => items.push(IrItem::Prove(IrProve {
                 name: as_str(&xs[1])?,

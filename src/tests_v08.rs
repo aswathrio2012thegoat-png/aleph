@@ -772,5 +772,81 @@ fn with_hole(flag: bool) -> int {
     assert!(res.get("result").unwrap().get("contents").unwrap().as_arr().unwrap()[0].get("text").unwrap().as_str().unwrap().contains("E214"));
 }
 
+#[test]
+fn v08_phase6_c11_structs_enums_ir_effects_and_corpus() {
+    use crate::agent;
+    use crate::codegen;
+    use crate::json::parse_json;
+    use std::process::Command;
+
+    // 1. C11 backend emits real typedef structs, tagged-union enums, field mutation & switch-match, executed via gcc
+    let src_c = r#"
+struct Vec2 { x: int, y: int }
+enum Shape { Point, Rect(int, int) }
+
+fn area(s: Shape) -> int {
+  return match s {
+    Shape::Point => 0,
+    Shape::Rect(w, h) => w * h,
+  }
+}
+
+fn shift_sum(dx: int) -> int {
+  let mut p: Vec2 = Vec2 { x: 10, y: 20 }
+  p.x = p.x + dx
+  return p.x + p.y
+}
+
+fn main() {
+  let r: Shape = Shape::Rect(6, 7)
+  out area(r)
+  out area(Shape::Point)
+  out shift_sum(5)
+}
+"#;
+    let prog_c = parse(src_c).unwrap();
+    let c_code = codegen::emit_c(&prog_c).unwrap();
+    assert!(c_code.contains("typedef struct") && c_code.contains("enum Shape_Tag") && c_code.contains("switch ("));
+
+    let dir = std::env::temp_dir().join(format!("aleph_v08_p6_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let c_path = dir.join("prog.c");
+    let c_bin = dir.join("prog_c");
+    fs::write(&c_path, &c_code).unwrap();
+    let cc = Command::new("gcc").args(["-std=c11", "-O2"]).arg(&c_path).arg("-o").arg(&c_bin).arg("-lm").status().unwrap();
+    assert!(cc.success(), "gcc failed on:\n{}", c_code);
+    let co = Command::new(&c_bin).output().unwrap();
+    assert!(co.status.success());
+    assert_eq!(String::from_utf8_lossy(&co.stdout).trim().lines().collect::<Vec<_>>(), vec!["42", "0", "35"]);
+    let _ = fs::remove_dir_all(&dir);
+
+    // 2. IR1 embeds static effects + match pattern labels and round-trips losslessly
+    let ir_prog = ir::lower_program(&prog_c);
+    let ir_txt = ir::emit_compact(&ir_prog);
+    assert!(ir_txt.contains("(\"pure\")") && ir_txt.contains("(\"io\")") && ir_txt.contains("arm:Shape::Rect(w, h)"), "ir={}", ir_txt);
+    let ir_rt = ir::parse_compact(&ir_txt).unwrap();
+    assert_eq!(ir_prog, ir_rt);
+
+    // 3. Verified corpus now generates all 12 categories including v0.8.0 structs/enums/Result/?/maps + effects
+    let lines = agent::generate_verified_corpus(24);
+    assert_eq!(lines.len(), 24);
+    let mut saw_struct = false;
+    let mut saw_enum = false;
+    let mut saw_result = false;
+    let mut saw_map = false;
+    for l in &lines {
+        let j = parse_json(l).unwrap();
+        assert!(j.get("effects").is_some());
+        let code = j.get("code").unwrap().as_str().unwrap();
+        if code.contains("struct Vec2_") { saw_struct = true; }
+        if code.contains("enum Shape_") { saw_enum = true; }
+        if code.contains("Result<int, str>") { saw_result = true; }
+        if code.contains("map<str, int>") { saw_map = true; }
+    }
+    assert!(saw_struct && saw_enum && saw_result && saw_map, "missing v0.8 corpus categories");
+}
+
+
 
 

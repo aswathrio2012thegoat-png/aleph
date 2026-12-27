@@ -448,7 +448,7 @@ pub fn generate_verified_corpus(count: usize) -> Vec<String> {
     let mut i = 0usize;
 
     while records.len() < target && i < target * 4 {
-        let cat = i % 8;
+        let cat = i % 12;
         let a = rng.range_i64(1, 25);
         let b = rng.range_i64(1, 25);
         let (prompt, code) = match cat {
@@ -498,11 +498,39 @@ pub fn generate_verified_corpus(count: usize) -> Vec<String> {
                     a * 6, b * 6, a + 10
                 ),
             ),
-            _ => (
+            7 => (
                 format!("Prove quadratic discriminant non-negativity (x - {})^2 + {} >= 0", a, b),
                 format!(
                     "prove sos_{}(x: float) {{ x * x - {} * x + {} >= 0 }}\nfn main() {{ out 1 }}",
                     i, 2 * a, a * a + b
+                ),
+            ),
+            8 => (
+                format!("Define a unit-checked struct Vec2_{} and shift its x field by {}m", i, a),
+                format!(
+                    "struct Vec2_{i} {{ x: float m, y: float m }}\nfn main() {{ let mut p: Vec2_{i} = Vec2_{i} {{ x: {b}.0m, y: 1.0m }}\n p.x += {a}.0m\n out p.x + p.y }}",
+                    i = i, a = a, b = b
+                ),
+            ),
+            9 => (
+                format!("Define an enum Shape_{} and exhaustively match its area", i),
+                format!(
+                    "enum Shape_{i} {{ Point, Rect(int, int) }}\nfn area_{i}(s: Shape_{i}) -> int {{ return match s {{ Shape_{i}::Point => 0, Shape_{i}::Rect(w, h) => w * h }} }}\nfn main() {{ out area_{i}(Shape_{i}::Rect({a}, {b})) }}",
+                    i = i, a = a, b = b
+                ),
+            ),
+            10 => (
+                "Write a safe integer division returning Result<int, str> and propagate with ?".to_string(),
+                format!(
+                    "fn sdiv_{i}(x: int, y: int) -> Result<int, str> {{ if y == 0 {{ return Err(\"zero\") }}\n return Ok(x / y) }}\nfn calc_{i}(x: int, y: int) -> Result<int, str> {{ let q = sdiv_{i}(x, y)?\n return Ok(q + {a}) }}\nfn main() {{ out match calc_{i}({ab}, {b}) {{ Ok(v) => v, Err(_) => -1 }} }}",
+                    i = i, a = a, b = b, ab = a * b
+                ),
+            ),
+            _ => (
+                "Store and query scores in a typed map<str, int> using UFCS .get() and tuples".to_string(),
+                format!(
+                    "fn main() {{ let mut m: map<str, int> = {{\"a\": {a}, \"b\": {b}}}\n let t: (int, int) = (m.get(\"a\", 0), m.get(\"missing\", {a}))\n out t.0 + t.1 }}",
+                    a = a, b = b
                 ),
             ),
         };
@@ -516,13 +544,15 @@ pub fn generate_verified_corpus(count: usize) -> Vec<String> {
         let Ok(vm_res) = run_program(&prog) else { continue };
         let packed = pack_ai(&prog);
         let ir_out = ir::emit_compact(&ir::optimize_and_validate(&ir::lower_program(&prog)).optimized);
+        let effects = crate::effects::effects_to_json(&prog);
         let rec = Json::obj(vec![
             ("id", Json::Num(records.len() as f64)),
-            ("source", Json::s("prover_filtered_synthetic_v0.7")),
+            ("source", Json::s("prover_filtered_synthetic_v0.8")),
             ("prompt", Json::s(prompt)),
             ("code", Json::s(&code)),
             ("alc1", Json::s(packed)),
             ("ir1", Json::s(ir_out)),
+            ("effects", effects),
             ("proved", Json::Num(rep.proved_count() as f64)),
             ("outputs", Json::Arr(vm_res.outputs.into_iter().map(Json::s).collect())),
             ("sha256", Json::s(sha256_hex(code.as_bytes()))),

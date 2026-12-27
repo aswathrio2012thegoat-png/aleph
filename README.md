@@ -1,12 +1,12 @@
-# ALEPH (`aleph`) v0.7.0 — AI-Native Language, Sound Proof Engine & Universal AI-Agent Plugin
+# ALEPH (`aleph`) v0.8.0 — AI-Native Language, Sound Proof Engine & Universal AI-Agent Plugin
 
-[![Core Size](https://img.shields.io/badge/binary-1.456_MB_%2F_10_MB_budget-brightgreen)](#measured-benchmarks)
+[![Core Size](https://img.shields.io/badge/binary-1.828_MB_%2F_10_MB_budget-brightgreen)](#measured-benchmarks)
 [![Dependencies](https://img.shields.io/badge/rust_deps-0-blue)](Cargo.toml)
-[![Tests](https://img.shields.io/badge/tests-51_passed-brightgreen)](src/tests_v07.rs)
-[![MCP](https://img.shields.io/badge/MCP-19_tools_%7C_stdio_JSON--RPC-purple)](docs/MCP_PLUGIN.md)
+[![Tests](https://img.shields.io/badge/tests-64_passed-brightgreen)](src/tests_v08.rs)
+[![MCP](https://img.shields.io/badge/MCP-23_tools_%7C_stdio_JSON--RPC-purple)](docs/MCP_PLUGIN.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-A self-contained, AI-native programming language, sound formal verification engine, pure-Rust Math/Logic/Stdlib suite, multi-target production compiler (`c`, `rust`, binary `wasm`, `wat`, `python`, `ts`), tamper-evident `@ALEPH-CERT-1` proof certificates, Universal Shared `IR1`, Sculta-Pipe 3D CAD toolchain, **and universal MCP / function-calling plugin for AI agents** — compiled into a single **`1,455,656 bytes` (`1.388 MiB` / `1.456 MB` decimal)** binary using **`14.6%` of the `10.00 MB` core budget**, with **zero external Rust crates**.
+A self-contained, AI-native programming language, sound formal verification engine, static transitive effect system, pure-Rust Math/Logic/Stdlib suite (12 VM-wired domains), multi-target production compiler (`c`, `rust`, binary `wasm`, `wat`, `python`, `ts`), tamper-evident `@ALEPH-CERT-1` proof certificates, effect-aware Universal Shared `IR1`, interactive `repl` & stdio `lsp`, Sculta-Pipe 3D CAD toolchain, **and universal MCP / function-calling plugin for AI agents (23 tools, 4 resources)** — compiled into a single **`1,828,072 bytes` (`1.743 MiB` / `1.828 MB` decimal)** binary using **`18.3%` of the `10.00 MB` core budget**, with **zero external Rust crates**.
 
 ## Use ALEPH in Any AI Agent (`plugin/`)
 

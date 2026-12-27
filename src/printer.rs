@@ -983,6 +983,12 @@ fn format_expr(e: &Expr, out: &mut String, indent: usize) {
     }
 }
 
+pub fn format_pattern_str(p: &Pattern) -> String {
+    let mut s = String::new();
+    format_pattern(p, &mut s);
+    s
+}
+
 fn format_pattern(p: &Pattern, out: &mut String) {
     match p {
         Pattern::Wildcard => out.push('_'),

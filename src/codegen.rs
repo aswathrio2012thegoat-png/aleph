@@ -172,28 +172,91 @@ static int64_t aleph_pow_i64(int64_t base, int64_t exp) {
 "#
     );
 
-    let c_ty = |t: CType, ctx: &str| -> Result<&'static str, String> {
-        match t {
-            CType::Int => Ok("int64_t"),
-            CType::Float => Ok("double"),
-            CType::Bool => Ok("bool"),
-            CType::Str => Ok("const char*"),
-            CType::Void => Ok("void"),
-            CType::Any => Err(format!("C backend does not yet support aggregate type in {}", ctx)),
-        }
-    };
+    let mut structs: HashMap<String, Vec<(String, String, CType)>> = HashMap::new();
+    let mut enums: HashMap<String, Vec<(String, Vec<(String, CType)>)>> = HashMap::new();
+    let mut named_types: HashSet<String> = HashSet::new();
+    let mut struct_order = Vec::new();
+    let mut enum_order = Vec::new();
 
     for it in &prog.items {
         match it {
             Item::Struct(st) => {
-                return Err(format!("C backend does not yet support struct '{}'", st.name));
+                named_types.insert(st.name.clone());
+                struct_order.push(st);
             }
             Item::Enum(en) => {
-                return Err(format!("C backend does not yet support enum '{}'", en.name));
+                named_types.insert(en.name.clone());
+                enum_order.push(en);
             }
             _ => {}
         }
     }
+
+    let c_type_str = |t: &TypeExpr, ctx: &str| -> Result<String, String> {
+        match &t.kind {
+            TypeKind::Int => Ok("int64_t".into()),
+            TypeKind::Float => Ok("double".into()),
+            TypeKind::Bool => Ok("bool".into()),
+            TypeKind::Str => Ok("const char*".into()),
+            TypeKind::UnitVoid => Ok("void".into()),
+            TypeKind::Named(n) if named_types.contains(n) => Ok(c_ident(n)),
+            _ => Err(format!("C backend does not yet support aggregate type in {}", ctx)),
+        }
+    };
+
+    // Emit struct typedefs
+    for st in &struct_order {
+        let _ = writeln!(out, "typedef struct {{");
+        let mut f_info = Vec::with_capacity(st.fields.len());
+        if st.fields.is_empty() {
+            out.push_str("  char _empty;\n");
+        }
+        for f in &st.fields {
+            let cs = c_type_str(&f.ty, &format!("field '{}.{}'", st.name, f.name))?;
+            let _ = writeln!(out, "  {} {};", cs, c_ident(&f.name));
+            f_info.push((f.name.clone(), cs, type_of_expr(&f.ty)));
+        }
+        let _ = writeln!(out, "}} {};\n", c_ident(&st.name));
+        structs.insert(st.name.clone(), f_info);
+    }
+
+    // Emit enum tag + tagged-union typedefs
+    for en in &enum_order {
+        let en_c = c_ident(&en.name);
+        let _ = writeln!(out, "enum {}_Tag {{", en_c);
+        let mut v_info = Vec::with_capacity(en.variants.len());
+        let mut has_payload = false;
+        for (idx, v) in en.variants.iter().enumerate() {
+            let _ = writeln!(out, "  {}_{} = {},", en_c, c_ident(&v.name), idx);
+            let mut ps = Vec::with_capacity(v.payload.len());
+            for (pi, pt) in v.payload.iter().enumerate() {
+                has_payload = true;
+                let cs = c_type_str(pt, &format!("variant '{}::{}' field {}", en.name, v.name, pi))?;
+                ps.push((cs, type_of_expr(pt)));
+            }
+            v_info.push((v.name.clone(), ps));
+        }
+        out.push_str("};\n");
+        let _ = writeln!(out, "typedef struct {{");
+        out.push_str("  int tag;\n");
+        if has_payload {
+            out.push_str("  union {\n");
+            for (vn, ps) in &v_info {
+                if !ps.is_empty() {
+                    out.push_str("    struct { ");
+                    for (pi, (cs, _)) in ps.iter().enumerate() {
+                        let _ = write!(out, "{} _{}; ", cs, pi);
+                    }
+                    let _ = writeln!(out, "}} {};", c_ident(vn));
+                }
+            }
+            out.push_str("  } data;\n");
+        }
+        let _ = writeln!(out, "}} {};\n", en_c);
+        enums.insert(en.name.clone(), v_info);
+    }
+
+    let c_ctx = CTypeCtx { structs: &structs, enums: &enums };
 
     // Forward declarations
     for it in &prog.items {
@@ -201,22 +264,21 @@ static int64_t aleph_pow_i64(int64_t base, int64_t exp) {
             if f.name == "main" {
                 continue;
             }
-            let rt = fn_ret_ctype(f);
+            let rt_s = f
+                .ret
+                .as_ref()
+                .map(|r| c_type_str(r, &format!("return type of '{}'", f.name)))
+                .transpose()?
+                .unwrap_or_else(|| "int64_t".into());
             let mut params = Vec::with_capacity(f.params.len());
             for p in &f.params {
                 params.push(format!(
                     "{} {}",
-                    c_ty(type_of_expr(&p.ty), &format!("parameter '{}.{}'", f.name, p.name))?,
+                    c_type_str(&p.ty, &format!("parameter '{}.{}'", f.name, p.name))?,
                     c_ident(&p.name)
                 ));
             }
-            let _ = writeln!(
-                out,
-                "{} {}({});",
-                c_ty(rt, &format!("return type of '{}'", f.name))?,
-                c_ident(&f.name),
-                params.join(", ")
-            );
+            let _ = writeln!(out, "{} {}({});", rt_s, c_ident(&f.name), params.join(", "));
         }
     }
     out.push('\n');
@@ -224,31 +286,35 @@ static int64_t aleph_pow_i64(int64_t base, int64_t exp) {
     for it in &prog.items {
         if let Item::Fn(f) = it {
             let mut vars = HashMap::new();
+            let mut var_named = HashMap::new();
             for p in &f.params {
                 vars.insert(p.name.clone(), type_of_expr(&p.ty));
+                if let TypeKind::Named(n) = &p.ty.kind {
+                    var_named.insert(p.name.clone(), n.clone());
+                }
             }
             let is_main = f.name == "main";
             let rt = if is_main { CType::Void } else { fn_ret_ctype(f) };
             if is_main {
                 out.push_str("int main(void) {\n");
             } else {
+                let rt_s = f
+                    .ret
+                    .as_ref()
+                    .map(|r| c_type_str(r, &format!("return type of '{}'", f.name)))
+                    .transpose()?
+                    .unwrap_or_else(|| "int64_t".into());
                 let mut params = Vec::with_capacity(f.params.len());
                 for p in &f.params {
                     params.push(format!(
                         "{} {}",
-                        c_ty(type_of_expr(&p.ty), &format!("parameter '{}.{}'", f.name, p.name))?,
+                        c_type_str(&p.ty, &format!("parameter '{}.{}'", f.name, p.name))?,
                         c_ident(&p.name)
                     ));
                 }
-                let _ = writeln!(
-                    out,
-                    "{} {}({}) {{",
-                    c_ty(rt, &format!("return type of '{}'", f.name))?,
-                    c_ident(&f.name),
-                    params.join(", ")
-                );
+                let _ = writeln!(out, "{} {}({}) {{", rt_s, c_ident(&f.name), params.join(", "));
             }
-            c_emit_block(&f.body, rt, !is_main && rt != CType::Void, &mut vars, &fn_rets, 1, &mut out)?;
+            c_emit_block(&f.body, rt, !is_main && rt != CType::Void, &mut vars, &mut var_named, &fn_rets, &c_ctx, 1, &mut out)?;
             if is_main {
                 out.push_str("  return 0;\n");
             }
@@ -256,6 +322,46 @@ static int64_t aleph_pow_i64(int64_t base, int64_t exp) {
         }
     }
     Ok(out)
+}
+
+struct CTypeCtx<'a> {
+    structs: &'a HashMap<String, Vec<(String, String, CType)>>,
+    enums: &'a HashMap<String, Vec<(String, Vec<(String, CType)>)>>,
+}
+
+fn c_infer_ctype(
+    e: &Expr,
+    vars: &HashMap<String, CType>,
+    var_named: &HashMap<String, String>,
+    fn_rets: &HashMap<String, CType>,
+    ctx: &CTypeCtx<'_>,
+) -> CType {
+    match &e.kind {
+        ExprKind::Field { target, name } => {
+            if let ExprKind::Var(vn) = &target.kind {
+                if let Some(sname) = var_named.get(vn) {
+                    if let Some(fields) = ctx.structs.get(sname) {
+                        if let Some((_, _, ct)) = fields.iter().find(|(fnm, _, _)| fnm == name) {
+                            return *ct;
+                        }
+                    }
+                }
+            }
+            CType::Float
+        }
+        ExprKind::Binary { op, lhs, rhs } => match op {
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+            | BinOp::And | BinOp::Or | BinOp::Implies => CType::Bool,
+            _ => {
+                let lt = c_infer_ctype(lhs, vars, var_named, fn_rets, ctx);
+                let rt = c_infer_ctype(rhs, vars, var_named, fn_rets, ctx);
+                if lt == CType::Str || rt == CType::Str { CType::Str }
+                else if lt == CType::Float || rt == CType::Float { CType::Float }
+                else { CType::Int }
+            }
+        },
+        _ => infer_expr_ctype(e, vars, fn_rets),
+    }
 }
 
 fn c_float_lit(val: f64) -> String {
@@ -266,7 +372,13 @@ fn c_float_lit(val: f64) -> String {
     s
 }
 
-fn c_emit_expr(e: &Expr, vars: &HashMap<String, CType>, fn_rets: &HashMap<String, CType>) -> Result<String, String> {
+fn c_emit_expr(
+    e: &Expr,
+    vars: &HashMap<String, CType>,
+    var_named: &HashMap<String, String>,
+    fn_rets: &HashMap<String, CType>,
+    ctx: &CTypeCtx<'_>,
+) -> Result<String, String> {
     match &e.kind {
         ExprKind::Int(v, u) => {
             if let Some((_, s)) = u {
@@ -281,12 +393,41 @@ fn c_emit_expr(e: &Expr, vars: &HashMap<String, CType>, fn_rets: &HashMap<String
         ExprKind::Bool(b) => Ok(if *b { "true" } else { "false" }.into()),
         ExprKind::Str(s) => Ok(format!("\"{}\"", escape_dq(s))),
         ExprKind::Var(n) => Ok(c_ident(n)),
-        ExprKind::Unary { op, expr } => Ok(format!("({}{})", match op { UnOp::Neg => "-", UnOp::Not => "!" }, c_emit_expr(expr, vars, fn_rets)?)),
+        ExprKind::StructInit { name, fields } => {
+            if !ctx.structs.contains_key(name) {
+                return Err(format!("unknown struct '{}' in C emitter", name));
+            }
+            let mut inits = Vec::with_capacity(fields.len());
+            for (k, v) in fields {
+                inits.push(format!(".{} = {}", c_ident(k), c_emit_expr(v, vars, var_named, fn_rets, ctx)?));
+            }
+            Ok(format!("(({}){{ {} }})", c_ident(name), inits.join(", ")))
+        }
+        ExprKind::VariantInit { enum_name, variant, args } => {
+            if !ctx.enums.contains_key(enum_name) {
+                return Err(format!("C backend does not yet support enum '{}'", enum_name));
+            }
+            let en_c = c_ident(enum_name);
+            let var_c = c_ident(variant);
+            if args.is_empty() {
+                Ok(format!("(({}){{ .tag = {}_{} }})", en_c, en_c, var_c))
+            } else {
+                let mut fs = Vec::with_capacity(args.len());
+                for (i, a) in args.iter().enumerate() {
+                    fs.push(format!("._{} = {}", i, c_emit_expr(a, vars, var_named, fn_rets, ctx)?));
+                }
+                Ok(format!("(({}){{ .tag = {}_{}, .data = {{ .{} = {{ {} }} }} }})", en_c, en_c, var_c, var_c, fs.join(", ")))
+            }
+        }
+        ExprKind::Field { target, name } => {
+            Ok(format!("{}.{}", c_emit_expr(target, vars, var_named, fn_rets, ctx)?, c_ident(name)))
+        }
+        ExprKind::Unary { op, expr } => Ok(format!("({}{})", match op { UnOp::Neg => "-", UnOp::Not => "!" }, c_emit_expr(expr, vars, var_named, fn_rets, ctx)?)),
         ExprKind::Binary { op, lhs, rhs } => {
-            let lt = infer_expr_ctype(lhs, vars, fn_rets);
-            let rt = infer_expr_ctype(rhs, vars, fn_rets);
-            let l = c_emit_expr(lhs, vars, fn_rets)?;
-            let r = c_emit_expr(rhs, vars, fn_rets)?;
+            let lt = c_infer_ctype(lhs, vars, var_named, fn_rets, ctx);
+            let rt = c_infer_ctype(rhs, vars, var_named, fn_rets, ctx);
+            let l = c_emit_expr(lhs, vars, var_named, fn_rets, ctx)?;
+            let r = c_emit_expr(rhs, vars, var_named, fn_rets, ctx)?;
             let both_int = lt == CType::Int && rt == CType::Int;
             Ok(match op {
                 BinOp::Add if both_int => format!("aleph_add_i64({}, {})", l, r),
@@ -301,7 +442,7 @@ fn c_emit_expr(e: &Expr, vars: &HashMap<String, CType>, fn_rets: &HashMap<String
             })
         }
         ExprKind::NamedCall { name, args } => {
-            let al: Result<Vec<String>, String> = args.iter().map(|a| c_emit_expr(&a.value, vars, fn_rets)).collect();
+            let al: Result<Vec<String>, String> = args.iter().map(|a| c_emit_expr(&a.value, vars, var_named, fn_rets, ctx)).collect();
             let al = al?;
             let mapped = match name.as_str() {
                 "gcd" => "aleph_gcd".into(),
@@ -321,59 +462,135 @@ fn c_emit_expr(e: &Expr, vars: &HashMap<String, CType>, fn_rets: &HashMap<String
             Ok(format!("{}({})", mapped, al.join(", ")))
         }
         ExprKind::If { cond, then_br, else_br } => {
-            let c = c_emit_expr(cond, vars, fn_rets)?;
+            let c = c_emit_expr(cond, vars, var_named, fn_rets, ctx)?;
             let t = then_br.tail.as_deref().ok_or("C ternary requires tail expression")?;
             let el = else_br.as_ref().and_then(|b| b.tail.as_deref()).ok_or("C ternary requires else branch")?;
-            Ok(format!("(({}) ? ({}) : ({}))", c, c_emit_expr(t, vars, fn_rets)?, c_emit_expr(el, vars, fn_rets)?))
+            Ok(format!("(({}) ? ({}) : ({}))", c, c_emit_expr(t, vars, var_named, fn_rets, ctx)?, c_emit_expr(el, vars, var_named, fn_rets, ctx)?))
         }
         other => Err(format!("unsupported expression in C emitter: {:?}", other)),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn c_emit_enum_match_return(
+    scrutinee: &Expr,
+    arms: &[MatchArm],
+    vars: &HashMap<String, CType>,
+    var_named: &HashMap<String, String>,
+    fn_rets: &HashMap<String, CType>,
+    ctx: &CTypeCtx<'_>,
+    indent: usize,
+    out: &mut String,
+) -> Result<(), String> {
+    let pad = "  ".repeat(indent);
+    let scrut_s = c_emit_expr(scrutinee, vars, var_named, fn_rets, ctx)?;
+    let _ = writeln!(out, "{}switch (({}).tag) {{", pad, scrut_s);
+    for arm in arms {
+        match &arm.pat {
+            Pattern::Variant { enum_name: Some(en), variant, args } => {
+                let en_c = c_ident(en);
+                let var_c = c_ident(variant);
+                let v_meta = ctx
+                    .enums
+                    .get(en)
+                    .and_then(|vs| vs.iter().find(|(vn, _)| vn == variant))
+                    .ok_or_else(|| format!("unknown enum variant '{}::{}' in C match", en, variant))?;
+                let _ = writeln!(out, "{}  case {}_{}: {{", pad, en_c, var_c);
+                let mut av = vars.clone();
+                let mut avn = var_named.clone();
+                for (pi, pat) in args.iter().enumerate() {
+                    if let Pattern::Bind(bn) = pat {
+                        let (cs, ct) = &v_meta.1[pi];
+                        let _ = writeln!(out, "{}    {} {} = ({}).data.{}._{};", pad, cs, c_ident(bn), scrut_s, var_c, pi);
+                        av.insert(bn.clone(), *ct);
+                        if !matches!(ct, CType::Int | CType::Float | CType::Bool | CType::Str) {
+                            avn.insert(bn.clone(), cs.clone());
+                        }
+                    }
+                }
+                let _ = writeln!(out, "{}    return {};", pad, c_emit_expr(&arm.body, &av, &avn, fn_rets, ctx)?);
+                let _ = writeln!(out, "{}  }}", pad);
+            }
+            Pattern::Wildcard | Pattern::Bind(_) => {
+                let _ = writeln!(out, "{}  default: return {};", pad, c_emit_expr(&arm.body, vars, var_named, fn_rets, ctx)?);
+            }
+            other => return Err(format!("unsupported pattern in C match emitter: {:?}", other)),
+        }
+    }
+    let _ = writeln!(out, "{}}}", pad);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn c_emit_block(
     b: &Block,
     ret_ty: CType,
     return_tail: bool,
     vars: &mut HashMap<String, CType>,
+    var_named: &mut HashMap<String, String>,
     fn_rets: &HashMap<String, CType>,
+    ctx: &CTypeCtx<'_>,
     indent: usize,
     out: &mut String,
 ) -> Result<(), String> {
     let pad = "  ".repeat(indent);
-    let c_ty = |t: CType, ctx: &str| -> Result<&'static str, String> {
+    let c_ty_prim = |t: CType, ctx_s: &str| -> Result<&'static str, String> {
         match t {
             CType::Int => Ok("int64_t"),
             CType::Float => Ok("double"),
             CType::Bool => Ok("bool"),
             CType::Str => Ok("const char*"),
             CType::Void => Ok("void"),
-            CType::Any => Err(format!("C backend does not yet support aggregate type in {}", ctx)),
+            CType::Any => Err(format!("C backend does not yet support aggregate type in {}", ctx_s)),
         }
     };
     for s in &b.stmts {
         match s {
             Stmt::Let(l) => {
-                let t = l.ty.as_ref().map(type_of_expr).unwrap_or_else(|| infer_expr_ctype(&l.init, vars, fn_rets));
-                let ty_s = c_ty(t, &format!("let '{}'", l.name))?;
-                let val = c_emit_expr(&l.init, vars, fn_rets)?;
-                vars.insert(l.name.clone(), t);
-                let _ = writeln!(out, "{}{} {} = {};", pad, ty_s, c_ident(&l.name), val);
+                let named_opt = match l.ty.as_ref().map(|t| &t.kind) {
+                    Some(TypeKind::Named(n)) if ctx.structs.contains_key(n) || ctx.enums.contains_key(n) => Some(n.clone()),
+                    None => match &l.init.kind {
+                        ExprKind::StructInit { name, .. } if ctx.structs.contains_key(name) => Some(name.clone()),
+                        ExprKind::VariantInit { enum_name, .. } if ctx.enums.contains_key(enum_name) => Some(enum_name.clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(nn) = named_opt {
+                    let val = c_emit_expr(&l.init, vars, var_named, fn_rets, ctx)?;
+                    vars.insert(l.name.clone(), CType::Any);
+                    var_named.insert(l.name.clone(), nn.clone());
+                    let _ = writeln!(out, "{}{} {} = {};", pad, c_ident(&nn), c_ident(&l.name), val);
+                } else {
+                    let t = l.ty.as_ref().map(type_of_expr).unwrap_or_else(|| c_infer_ctype(&l.init, vars, var_named, fn_rets, ctx));
+                    let ty_s = c_ty_prim(t, &format!("let '{}'", l.name))?;
+                    let val = c_emit_expr(&l.init, vars, var_named, fn_rets, ctx)?;
+                    vars.insert(l.name.clone(), t);
+                    let _ = writeln!(out, "{}{} {} = {};", pad, ty_s, c_ident(&l.name), val);
+                }
             }
             Stmt::Assign { name, value, index: None, field: None, .. } => {
-                let _ = writeln!(out, "{}{} = {};", pad, c_ident(name), c_emit_expr(value, vars, fn_rets)?);
+                let _ = writeln!(out, "{}{} = {};", pad, c_ident(name), c_emit_expr(value, vars, var_named, fn_rets, ctx)?);
+            }
+            Stmt::Assign { name, value, index: None, field: Some(f), .. } => {
+                let _ = writeln!(out, "{}{}.{} = {};", pad, c_ident(name), c_ident(f), c_emit_expr(value, vars, var_named, fn_rets, ctx)?);
             }
             Stmt::Assert { cond, .. } => {
-                let _ = writeln!(out, "{}if (!({})) {{ fprintf(stderr, \"assertion failed\\n\"); exit(1); }}", pad, c_emit_expr(cond, vars, fn_rets)?);
+                let _ = writeln!(out, "{}if (!({})) {{ fprintf(stderr, \"assertion failed\\n\"); exit(1); }}", pad, c_emit_expr(cond, vars, var_named, fn_rets, ctx)?);
             }
             Stmt::Return { value: Some(v), .. } => {
-                let _ = writeln!(out, "{}return {};", pad, c_emit_expr(v, vars, fn_rets)?);
+                if let ExprKind::Match { scrutinee, arms } = &v.kind {
+                    c_emit_enum_match_return(scrutinee, arms, vars, var_named, fn_rets, ctx, indent, out)?;
+                } else {
+                    let _ = writeln!(out, "{}return {};", pad, c_emit_expr(v, vars, var_named, fn_rets, ctx)?);
+                }
             }
             Stmt::Return { value: None, .. } => {
                 let _ = writeln!(out, "{}return;", pad);
             }
             Stmt::Out { value, .. } => {
-                let vt = infer_expr_ctype(value, vars, fn_rets);
-                let ex = c_emit_expr(value, vars, fn_rets)?;
+                let vt = c_infer_ctype(value, vars, var_named, fn_rets, ctx);
+                let ex = c_emit_expr(value, vars, var_named, fn_rets, ctx)?;
                 match vt {
                     CType::Int => { let _ = writeln!(out, "{}printf(\"%\" PRId64 \"\\n\", (int64_t)({}));", pad, ex); }
                     CType::Bool => { let _ = writeln!(out, "{}printf(\"%s\\n\", ({}) ? \"true\" : \"false\");", pad, ex); }
@@ -382,34 +599,38 @@ fn c_emit_block(
                 }
             }
             Stmt::For { var, start, end, inclusive, body, .. } => {
-                let s_e = c_emit_expr(start, vars, fn_rets)?;
-                let e_e = c_emit_expr(end, vars, fn_rets)?;
+                let s_e = c_emit_expr(start, vars, var_named, fn_rets, ctx)?;
+                let e_e = c_emit_expr(end, vars, var_named, fn_rets, ctx)?;
                 let cmp = if *inclusive { "<=" } else { "<" };
                 let _ = writeln!(out, "{}for (int64_t {v} = {s}; {v} {cmp} {e}; {v}++) {{", pad, v = c_ident(var), s = s_e, cmp = cmp, e = e_e);
                 let mut lv = vars.clone();
+                let mut lvn = var_named.clone();
                 lv.insert(var.clone(), CType::Int);
-                c_emit_block(body, ret_ty, false, &mut lv, fn_rets, indent + 1, out)?;
+                c_emit_block(body, ret_ty, false, &mut lv, &mut lvn, fn_rets, ctx, indent + 1, out)?;
                 let _ = writeln!(out, "{}}}", pad);
             }
             Stmt::While { cond, body, .. } => {
-                let _ = writeln!(out, "{}while ({}) {{", pad, c_emit_expr(cond, vars, fn_rets)?);
+                let _ = writeln!(out, "{}while ({}) {{", pad, c_emit_expr(cond, vars, var_named, fn_rets, ctx)?);
                 let mut lv = vars.clone();
-                c_emit_block(body, ret_ty, false, &mut lv, fn_rets, indent + 1, out)?;
+                let mut lvn = var_named.clone();
+                c_emit_block(body, ret_ty, false, &mut lv, &mut lvn, fn_rets, ctx, indent + 1, out)?;
                 let _ = writeln!(out, "{}}}", pad);
             }
             Stmt::Expr { expr, .. } => {
                 if let ExprKind::If { cond, then_br, else_br } = &expr.kind {
-                    let _ = writeln!(out, "{}if ({}) {{", pad, c_emit_expr(cond, vars, fn_rets)?);
+                    let _ = writeln!(out, "{}if ({}) {{", pad, c_emit_expr(cond, vars, var_named, fn_rets, ctx)?);
                     let mut tv = vars.clone();
-                    c_emit_block(then_br, ret_ty, false, &mut tv, fn_rets, indent + 1, out)?;
+                    let mut tvn = var_named.clone();
+                    c_emit_block(then_br, ret_ty, false, &mut tv, &mut tvn, fn_rets, ctx, indent + 1, out)?;
                     if let Some(el) = else_br {
                         let _ = writeln!(out, "{}}} else {{", pad);
                         let mut ev = vars.clone();
-                        c_emit_block(el, ret_ty, false, &mut ev, fn_rets, indent + 1, out)?;
+                        let mut evn = var_named.clone();
+                        c_emit_block(el, ret_ty, false, &mut ev, &mut evn, fn_rets, ctx, indent + 1, out)?;
                     }
                     let _ = writeln!(out, "{}}}", pad);
                 } else {
-                    let _ = writeln!(out, "{}{};", pad, c_emit_expr(expr, vars, fn_rets)?);
+                    let _ = writeln!(out, "{}{};", pad, c_emit_expr(expr, vars, var_named, fn_rets, ctx)?);
                 }
             }
             other => return Err(format!("unsupported statement in C emitter: {:?}", other)),
@@ -418,20 +639,24 @@ fn c_emit_block(
     if let Some(t) = &b.tail {
         if return_tail {
             if let ExprKind::If { cond, then_br, else_br } = &t.kind {
-                let _ = writeln!(out, "{}if ({}) {{", pad, c_emit_expr(cond, vars, fn_rets)?);
+                let _ = writeln!(out, "{}if ({}) {{", pad, c_emit_expr(cond, vars, var_named, fn_rets, ctx)?);
                 let mut tv = vars.clone();
-                c_emit_block(then_br, ret_ty, true, &mut tv, fn_rets, indent + 1, out)?;
+                let mut tvn = var_named.clone();
+                c_emit_block(then_br, ret_ty, true, &mut tv, &mut tvn, fn_rets, ctx, indent + 1, out)?;
                 if let Some(el) = else_br {
                     let _ = writeln!(out, "{}}} else {{", pad);
                     let mut ev = vars.clone();
-                    c_emit_block(el, ret_ty, true, &mut ev, fn_rets, indent + 1, out)?;
+                    let mut evn = var_named.clone();
+                    c_emit_block(el, ret_ty, true, &mut ev, &mut evn, fn_rets, ctx, indent + 1, out)?;
                 }
                 let _ = writeln!(out, "{}}}", pad);
+            } else if let ExprKind::Match { scrutinee, arms } = &t.kind {
+                c_emit_enum_match_return(scrutinee, arms, vars, var_named, fn_rets, ctx, indent, out)?;
             } else {
-                let _ = writeln!(out, "{}return {};", pad, c_emit_expr(t, vars, fn_rets)?);
+                let _ = writeln!(out, "{}return {};", pad, c_emit_expr(t, vars, var_named, fn_rets, ctx)?);
             }
         } else {
-            let _ = writeln!(out, "{}{};", pad, c_emit_expr(t, vars, fn_rets)?);
+            let _ = writeln!(out, "{}{};", pad, c_emit_expr(t, vars, var_named, fn_rets, ctx)?);
         }
     }
     Ok(())
