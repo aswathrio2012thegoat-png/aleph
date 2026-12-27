@@ -49,6 +49,7 @@ pub enum Value {
     Map(BTreeMap<MapKey, Value>),
     Struct { name: String, fields: BTreeMap<String, Value> },
     Enum { enum_name: String, variant: String, args: Vec<Value> },
+    Handle(crate::vm_stdlib::HandleKind, usize),
     Void,
 }
 
@@ -117,6 +118,7 @@ fn values_eq(a: &Value, b: &Value) -> bool {
             Value::Enum { enum_name: e1, variant: v1, args: a1 },
             Value::Enum { enum_name: e2, variant: v2, args: a2 },
         ) => e1 == e2 && v1 == v2 && a1.len() == a2.len() && a1.iter().zip(a2.iter()).all(|(p, q)| values_eq(p, q)),
+        (Value::Handle(k1, id1), Value::Handle(k2, id2)) => k1 == k2 && id1 == id2,
         _ => false,
     }
 }
@@ -179,6 +181,7 @@ impl fmt::Display for Value {
                 }
                 Ok(())
             }
+            Value::Handle(k, id) => write!(f, "<{}#{}>", k, id),
             Value::Void => write!(f, "void"),
         }
     }
@@ -613,6 +616,7 @@ pub fn run_program(prog: &Program) -> Result<VmResult, String> {
     }
 
     let mut globals: HashMap<String, Value> = HashMap::new();
+    let mut handles = crate::vm_stdlib::RuntimeHandles::default();
     let mut outputs: Vec<String> = Vec::new();
     let mut steps = 0usize;
     let max_steps = max_step_budget();
@@ -638,6 +642,7 @@ pub fn run_program(prog: &Program) -> Result<VmResult, String> {
                 tmp_idx,
                 &fns,
                 &mut globals,
+                &mut handles,
                 &mut outputs,
                 &mut steps,
                 max_steps,
@@ -658,6 +663,7 @@ pub fn run_program(prog: &Program) -> Result<VmResult, String> {
             main_idx,
             &fns,
             &mut globals,
+            &mut handles,
             &mut outputs,
             &mut steps,
             max_steps,
@@ -705,6 +711,7 @@ fn exec_entry(
     entry_idx: usize,
     fns: &[CompiledFn],
     globals: &mut HashMap<String, Value>,
+    handles: &mut crate::vm_stdlib::RuntimeHandles,
     outputs: &mut Vec<String>,
     steps: &mut usize,
     max_steps: usize,
@@ -1090,7 +1097,7 @@ fn exec_entry(
             }
             Op::Call(name, argc) => {
                 let arg_start = stack.len().checked_sub(*argc).ok_or("stack underflow")?;
-                let rv = call_builtin(name, &stack[arg_start..], outputs)?;
+                let rv = call_builtin(name, &stack[arg_start..], outputs, handles)?;
                 stack.truncate(arg_start);
                 stack.push(rv);
             }
@@ -1126,7 +1133,15 @@ fn exec_entry(
     }
 }
 
-fn call_builtin(name: &str, args: &[Value], outputs: &mut Vec<String>) -> Result<Value, String> {
+fn call_builtin(
+    name: &str,
+    args: &[Value],
+    outputs: &mut Vec<String>,
+    handles: &mut crate::vm_stdlib::RuntimeHandles,
+) -> Result<Value, String> {
+    if let Some(res) = crate::vm_stdlib::call_stdlib_builtin(name, args, handles) {
+        return res;
+    }
     match name {
         "print" => {
             let line = args.iter().map(|v| format!("{}", v)).collect::<Vec<_>>().join(" ");

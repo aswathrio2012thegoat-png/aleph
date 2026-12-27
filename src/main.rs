@@ -21,6 +21,7 @@ mod sym;
 mod types;
 mod units;
 mod vm;
+mod vm_stdlib;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

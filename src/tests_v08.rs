@@ -253,3 +253,133 @@ fn v08_modules_sandbox_cycles_and_roundtrip() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn v08_phase2_stdlib_codecs_db_spatial_and_cache() {
+    let src = r#"
+fn main() {
+  // CBOR / MsgPack / Proto / JSON / Base64 / Hex
+  let obj = {"name": "aleph", "ver": 8}
+  let cbor_h = cbor_encode_hex(obj)
+  let cbor_v = unwrap(cbor_decode_hex(cbor_h))
+  out cbor_v["name"]
+
+  let mp_h = msgpack_encode_hex(obj)
+  let mp_v = unwrap(msgpack_decode_hex(mp_h))
+  out mp_v["ver"]
+
+  let pr_h = proto_encode_hex([(1, 42), (2, "ok")])
+  let pr_v = unwrap(proto_decode_hex(pr_h))
+  out pr_v[0].1
+  out pr_v[1].1
+
+  let js = json_encode({"k": 9})
+  out unwrap(json_decode(js))["k"]
+  out base64_encode("hi")
+
+  // InMemoryDb
+  let db = db_new()
+  db_insert(db, "users", {"id": 1, "role": "admin"})
+  db_insert(db, "users", {"id": 2, "role": "guest"})
+  out db_count(db, "users")
+  out len(db_select(db, "users", "role", "admin"))
+  out db_delete(db, "users", "id", 2)
+  out db_count(db, "users")
+
+  // QuadTree2D
+  let qt = qt_new(0.0, 0.0, 100.0, 100.0)
+  out qt_insert(qt, 10.0, 10.0, 101)
+  out qt_insert(qt, 90.0, 90.0, 202)
+  out len(qt_query(qt, 0.0, 0.0, 20.0, 20.0))
+  out unwrap(qt_nearest(qt, 11.0, 9.0)).2
+
+  // PersistentMap (immutable!)
+  let p0 = pmap_new()
+  let p1 = pmap_set(p0, "a", 123)
+  out pmap_len(p0)
+  out pmap_len(p1)
+  out unwrap(pmap_get(p1, "a"))
+
+  // BloomFilter & LruCache
+  let bl = bloom_new(256, 3)
+  bloom_insert(bl, "alpha")
+  out bloom_check(bl, "alpha")
+
+  let lru = lru_new(2)
+  lru_put(lru, "k1", 10)
+  lru_put(lru, "k2", 20)
+  lru_put(lru, "k3", 30)
+  out lru_len(lru)
+  out is_none(lru_get(lru, "k1"))
+  out unwrap(lru_get(lru, "k3"))
+}
+"#;
+    let res = check_and_run(src);
+    assert_eq!(
+        res.outputs,
+        vec![
+            "aleph", "8", "42", "ok", "9", "aGk=",
+            "2", "1", "1", "1",
+            "true", "true", "1", "101",
+            "0", "1", "123",
+            "true",
+            "2", "true", "30"
+        ]
+    );
+}
+
+#[test]
+fn v08_phase2_stdlib_ml_concurrency_net_fs_pkg() {
+    let dir = std::env::temp_dir().join("aleph_v08_fs_test");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    std::env::set_var("ALEPH_FS_ROOT", &dir);
+
+    let src = r#"
+fn main() {
+  // Extended ML
+  out len(layer_norm([1.0, 2.0, 3.0], 0.00001))
+  out matmul_flat([1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0], 2, 2, 2)[0]
+  out dense_forward([1.0, 2.0], [3.0, 4.0], [1.0], 1)[0]
+  out conv1d([1.0, 2.0, 3.0], [1.0, 1.0])[0]
+
+  // Concurrency
+  let ch = chan_new(2)
+  out chan_send(ch, 77)
+  out unwrap(chan_recv(ch))
+  out is_none(chan_recv(ch))
+  let primes = par_apply("is_prime", [2, 4, 17, 18])
+  out primes[2]
+
+  // Net & WebSocket
+  let req = unwrap(http_parse_req("GET /hello HTTP/1.1\r\nHost: example.com\r\n\r\nhi"))
+  out req["method"]
+  out req["path"]
+  out len(ws_accept_key("dGhlIHNhbXBsZSBub25jZQ=="))
+  let frame = ws_encode_hex(1, "ping")
+  out unwrap(ws_decode_hex(frame)).1
+
+  // Sandboxed FS
+  out unwrap(fs_write("hello.txt", "world", true))
+  out unwrap(fs_read("hello.txt"))
+  out is_err(fs_read("../escape.txt"))
+  out len(unwrap(fs_list(".")))
+
+  // Pkg digest
+  let d = pkg_digest("fn main() {}")
+  out pkg_verify_digest("fn main() {}", d)
+}
+"#;
+    let res = check_and_run(src);
+    assert_eq!(
+        res.outputs,
+        vec![
+            "3", "19", "12", "3",
+            "true", "77", "true", "true",
+            "GET", "/hello", "28", "ping",
+            "true", "world", "true", "1",
+            "true"
+        ]
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
