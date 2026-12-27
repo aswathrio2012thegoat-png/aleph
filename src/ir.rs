@@ -162,6 +162,62 @@ fn lower_item(item: &Item) -> IrItem {
             name: d.name.clone(),
             entries: d.entries.iter().map(lower_domain_entry).collect(),
         }),
+        Item::Struct(st) => IrItem::TypeAlias {
+            name: format!("struct {}", st.name),
+            ty: IrType {
+                name: format!(
+                    "{{{}}}",
+                    st.fields
+                        .iter()
+                        .map(|f| format!("{}:{}", f.name, lower_type(&f.ty).name))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ),
+                elem: None,
+                unit: None,
+                owned: false,
+                refine: None,
+            },
+        },
+        Item::Enum(en) => IrItem::TypeAlias {
+            name: format!("enum {}", en.name),
+            ty: IrType {
+                name: format!(
+                    "{{{}}}",
+                    en.variants
+                        .iter()
+                        .map(|v| if v.payload.is_empty() {
+                            v.name.clone()
+                        } else {
+                            format!(
+                                "{}({})",
+                                v.name,
+                                v.payload
+                                    .iter()
+                                    .map(|p| lower_type(p).name)
+                                    .collect::<Vec<_>>()
+                                    .join(",")
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("|")
+                ),
+                elem: None,
+                unit: None,
+                owned: false,
+                refine: None,
+            },
+        },
+        Item::Import(imp) => IrItem::TypeAlias {
+            name: imp.alias.clone().unwrap_or_else(|| format!("import:{}", imp.path)),
+            ty: IrType {
+                name: format!("module({})", imp.path),
+                elem: None,
+                unit: None,
+                owned: false,
+                refine: None,
+            },
+        },
     }
 }
 
@@ -177,6 +233,13 @@ fn lower_type(ty: &TypeExpr) -> IrType {
         TypeKind::Str => ("str".into(), None),
         TypeKind::UnitVoid => ("void".into(), None),
         TypeKind::List(inner) => ("list".into(), Some(Box::new(lower_type(inner)))),
+        TypeKind::Map(k, v) => (format!("map<{},{}>", lower_type(k).name, lower_type(v).name), None),
+        TypeKind::Option(inner) => ("Option".into(), Some(Box::new(lower_type(inner)))),
+        TypeKind::Result(ok, err) => (format!("Result<{},{}>", lower_type(ok).name, lower_type(err).name), None),
+        TypeKind::Tuple(ts) => (
+            format!("({})", ts.iter().map(|t| lower_type(t).name).collect::<Vec<_>>().join(",")),
+            None,
+        ),
         TypeKind::Named(n) => (n.clone(), None),
         TypeKind::Any => ("any".into(), None),
     };
@@ -240,8 +303,8 @@ fn lower_stmt(s: &Stmt) -> IrNode {
             ty: l.ty.as_ref().map(lower_type),
             init: Box::new(lower_expr(&l.init)),
         },
-        Stmt::Assign { name, index, value, .. } => IrNode::Assign {
-            name: name.clone(),
+        Stmt::Assign { name, index, field, value, .. } => IrNode::Assign {
+            name: if let Some(f) = field { format!("{}.{}", name, f) } else { name.clone() },
             index: index.as_ref().map(|i| Box::new(lower_expr(i))),
             value: Box::new(lower_expr(value)),
         },
@@ -276,6 +339,39 @@ fn lower_expr(e: &Expr) -> IrNode {
         ExprKind::Str(s) => IrNode::Str(s.clone()),
         ExprKind::Var(n) => IrNode::Var(n.clone()),
         ExprKind::List(xs) => IrNode::List(xs.iter().map(lower_expr).collect()),
+        ExprKind::Tuple(xs) => IrNode::Call {
+            name: "__tuple".into(),
+            args: xs.iter().map(|x| (None, lower_expr(x))).collect(),
+        },
+        ExprKind::Map(entries) => IrNode::Call {
+            name: "__map".into(),
+            args: entries
+                .iter()
+                .flat_map(|(k, v)| vec![(None, lower_expr(k)), (None, lower_expr(v))])
+                .collect(),
+        },
+        ExprKind::StructInit { name, fields } => IrNode::Call {
+            name: format!("__struct:{}", name),
+            args: fields.iter().map(|(k, v)| (Some(k.clone()), lower_expr(v))).collect(),
+        },
+        ExprKind::VariantInit { enum_name, variant, args } => IrNode::Call {
+            name: format!("{}::{}", enum_name, variant),
+            args: args.iter().map(|x| (None, lower_expr(x))).collect(),
+        },
+        ExprKind::Field { target, name } => IrNode::Call {
+            name: format!("__field:{}", name),
+            args: vec![(None, lower_expr(target))],
+        },
+        ExprKind::Try(inner) => IrNode::Call {
+            name: "__try".into(),
+            args: vec![(None, lower_expr(inner))],
+        },
+        ExprKind::Match { scrutinee, arms } => IrNode::Call {
+            name: "__match".into(),
+            args: std::iter::once((None, lower_expr(scrutinee)))
+                .chain(arms.iter().map(|a| (Some("_arm".into()), lower_expr(&a.body))))
+                .collect(),
+        },
         ExprKind::NamedCall { name, args } => IrNode::Call {
             name: name.clone(),
             args: args.iter().map(|a| (a.key.clone(), lower_expr(&a.value))).collect(),

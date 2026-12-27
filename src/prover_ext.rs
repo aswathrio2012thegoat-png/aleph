@@ -171,7 +171,7 @@ fn infer_block_invs(fn_name: &str, b: &Block, env: &mut Env, out: &mut Vec<Infer
 fn is_monotone_nonneg_update(body: &Block, var: &str, env: &Env) -> bool {
     let mut saw_update = false;
     for s in &body.stmts {
-        if let Stmt::Assign { name, index: None, value, span } = s {
+        if let Stmt::Assign { name, index: None, field: None, value, span } = s {
             if name != var { continue; }
             if let ExprKind::Binary { op: BinOp::Add, lhs, rhs } = &value.kind {
                 let inc = match (&lhs.kind, &rhs.kind) {

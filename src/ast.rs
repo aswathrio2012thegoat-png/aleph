@@ -11,8 +11,48 @@ pub enum Item {
     Fn(FnDecl),
     Prove(ProveDecl),
     TypeAlias(TypeAliasDecl),
+    Struct(StructDecl),
+    Enum(EnumDecl),
+    Import(ImportDecl),
     GlobalLet(LetStmt),
     Domain(DomainDecl),
+}
+
+#[derive(Debug, Clone)]
+pub struct StructField {
+    pub name: String,
+    pub ty: TypeExpr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct StructDecl {
+    pub is_pub: bool,
+    pub name: String,
+    pub fields: Vec<StructField>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct EnumVariant {
+    pub name: String,
+    pub payload: Vec<TypeExpr>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct EnumDecl {
+    pub is_pub: bool,
+    pub name: String,
+    pub variants: Vec<EnumVariant>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct ImportDecl {
+    pub path: String,
+    pub alias: Option<String>,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone)]
@@ -47,6 +87,10 @@ pub enum TypeKind {
     Str,
     UnitVoid,
     List(Box<TypeExpr>),
+    Map(Box<TypeExpr>, Box<TypeExpr>),
+    Option(Box<TypeExpr>),
+    Result(Box<TypeExpr>, Box<TypeExpr>),
+    Tuple(Vec<TypeExpr>),
     Named(String),
     Any,
 }
@@ -167,6 +211,7 @@ pub enum Stmt {
     Assign {
         name: String,
         index: Option<Expr>,
+        field: Option<String>,
         value: Expr,
         span: Span,
     },
@@ -234,6 +279,26 @@ pub enum ExprKind {
     Str(String),
     Var(String),
     List(Vec<Expr>),
+    Tuple(Vec<Expr>),
+    Map(Vec<(Expr, Expr)>),
+    StructInit {
+        name: String,
+        fields: Vec<(String, Expr)>,
+    },
+    VariantInit {
+        enum_name: String,
+        variant: String,
+        args: Vec<Expr>,
+    },
+    Field {
+        target: Box<Expr>,
+        name: String,
+    },
+    Try(Box<Expr>),
+    Match {
+        scrutinee: Box<Expr>,
+        arms: Vec<MatchArm>,
+    },
     NamedCall {
         name: String,
         args: Vec<NodeArg>,
@@ -259,6 +324,32 @@ pub enum ExprKind {
     Block(Block),
     Range(Box<Expr>, Box<Expr>),
     RangeInclusive(Box<Expr>, Box<Expr>),
+}
+
+#[derive(Debug, Clone)]
+pub struct MatchArm {
+    pub pat: Pattern,
+    pub body: Expr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum Pattern {
+    Wildcard,
+    Bind(String),
+    Int(i64),
+    Bool(bool),
+    Str(String),
+    Tuple(Vec<Pattern>),
+    Variant {
+        enum_name: Option<String>,
+        variant: String,
+        args: Vec<Pattern>,
+    },
+    Struct {
+        name: String,
+        fields: Vec<(String, Pattern)>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

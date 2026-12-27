@@ -33,6 +33,8 @@ struct VarInfo {
     is_int: bool,
     is_str: bool,
     is_list: bool,
+    is_bool: bool,
+    type_name: Option<String>,
     list_len: Option<usize>,
     owned: bool,
     moved: bool,
@@ -44,6 +46,7 @@ struct FnSig {
     ret_unit: Unit,
     ret_is_int: bool,
     ret_is_str: bool,
+    ret_type_name: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -52,6 +55,47 @@ struct PostCtx {
     posts: Vec<Expr>,
     ret_unit: Option<Unit>,
     ret_range: Option<(f64, f64)>,
+    ret_type_name: Option<String>,
+}
+
+fn builtin_enums() -> HashMap<String, EnumDecl> {
+    let sp = Span::new(0, 0, 0, 0);
+    let any_ty = TypeExpr { kind: TypeKind::Any, unit: None, unit_scale: None, refine: None, owned: false, span: sp };
+    let mut m = HashMap::new();
+    m.insert(
+        "Option".into(),
+        EnumDecl {
+            is_pub: true,
+            name: "Option".into(),
+            variants: vec![
+                EnumVariant { name: "Some".into(), payload: vec![any_ty.clone()], span: sp },
+                EnumVariant { name: "None".into(), payload: vec![], span: sp },
+            ],
+            span: sp,
+        },
+    );
+    m.insert(
+        "Result".into(),
+        EnumDecl {
+            is_pub: true,
+            name: "Result".into(),
+            variants: vec![
+                EnumVariant { name: "Ok".into(), payload: vec![any_ty.clone()], span: sp },
+                EnumVariant { name: "Err".into(), payload: vec![any_ty], span: sp },
+            ],
+            span: sp,
+        },
+    );
+    m
+}
+
+fn type_label(t: &TypeExpr) -> Option<String> {
+    match &t.kind {
+        TypeKind::Named(n) => Some(n.clone()),
+        TypeKind::Option(_) => Some("Option".into()),
+        TypeKind::Result(_, _) => Some("Result".into()),
+        _ => None,
+    }
 }
 
 pub fn verify_program(prog: &Program) -> VerificationReport {
@@ -60,6 +104,8 @@ pub fn verify_program(prog: &Program) -> VerificationReport {
         diagnostics: Vec::new(),
         fn_sigs: HashMap::new(),
         type_aliases: HashMap::new(),
+        structs: HashMap::new(),
+        enums: builtin_enums(),
         post_ctx: None,
     };
     checker.run(prog);
@@ -74,12 +120,14 @@ struct Checker {
     diagnostics: Vec<Diagnostic>,
     fn_sigs: HashMap<String, FnSig>,
     type_aliases: HashMap<String, TypeExpr>,
+    structs: HashMap<String, StructDecl>,
+    enums: HashMap<String, EnumDecl>,
     post_ctx: Option<PostCtx>,
 }
 
 impl Checker {
     fn run(&mut self, prog: &Program) {
-        // Pass 1: collect type aliases and function signatures
+        // Pass 1: collect type aliases, structs, enums, and function signatures
         let mut fn_names = Vec::new();
         let mut fn_idx: HashMap<String, usize> = HashMap::new();
         let mut fn_spans: HashMap<String, Span> = HashMap::new();
@@ -88,13 +136,20 @@ impl Checker {
                 Item::TypeAlias(ta) => {
                     self.type_aliases.insert(ta.name.clone(), ta.ty.clone());
                 }
+                Item::Struct(st) => {
+                    self.structs.insert(st.name.clone(), st.clone());
+                }
+                Item::Enum(en) => {
+                    self.enums.insert(en.name.clone(), en.clone());
+                }
                 Item::Fn(f) => {
                     let ret_unit = f.ret.as_ref().and_then(|t| t.unit).unwrap_or(Unit::NONE);
                     let ret_is_int = f.ret.as_ref().map(|t| matches!(t.kind, TypeKind::Int)).unwrap_or(false);
                     let ret_is_str = f.ret.as_ref().map(|t| matches!(t.kind, TypeKind::Str)).unwrap_or(false);
+                    let ret_type_name = f.ret.as_ref().and_then(type_label);
                     self.fn_sigs.insert(
                         f.name.clone(),
-                        FnSig { params: f.params.clone(), ret_unit, ret_is_int, ret_is_str },
+                        FnSig { params: f.params.clone(), ret_unit, ret_is_int, ret_is_str, ret_type_name },
                     );
                     if !fn_idx.contains_key(&f.name) {
                         fn_idx.insert(f.name.clone(), fn_names.len());
@@ -152,7 +207,7 @@ impl Checker {
                 Item::Prove(p) => self.check_prove(p, &global_env),
                 Item::Fn(f) => self.check_fn(f, &global_env, &global_vars),
                 Item::Domain(d) => self.check_domain(d, &global_env, &global_vars),
-                Item::TypeAlias(_) => {}
+                Item::TypeAlias(_) | Item::Struct(_) | Item::Enum(_) | Item::Import(_) => {}
             }
         }
     }
@@ -206,9 +261,11 @@ impl Checker {
         } else if is_int {
             env.is_int.insert(p.name.clone());
         }
+        let is_bool = matches!(ty.kind, TypeKind::Bool);
+        let type_name = type_label(&ty);
         vars.insert(
             p.name.clone(),
-            VarInfo { unit, is_int, is_str, is_list, list_len: None, owned: ty.owned, moved: false },
+            VarInfo { unit, is_int, is_str, is_list, is_bool, type_name, list_len: None, owned: ty.owned, moved: false },
         );
     }
 
@@ -333,11 +390,13 @@ impl Checker {
             }
         }
 
+        let ret_type_name = f.ret.as_ref().and_then(|t| type_label(&self.resolve_type(t)));
         let prev_post = self.post_ctx.replace(PostCtx {
             fn_name: f.name.clone(),
             posts: f.posts.clone(),
             ret_unit,
             ret_range,
+            ret_type_name,
         });
 
         let (body_unit, body_expr) = self.check_block(&f.body, &mut env, &mut vars, dec_ctx.as_ref());
@@ -402,7 +461,10 @@ impl Checker {
                     }
                     let is_str = ty.as_ref().map(|t| matches!(t.kind, TypeKind::Str)).unwrap_or(false)
                         || matches!(init.kind, ExprKind::Str(_));
-                    vars.insert(name.clone(), VarInfo { unit: u, is_int, is_str, is_list: false, list_len: None, owned: false, moved: false });
+                    let is_bool = ty.as_ref().map(|t| matches!(t.kind, TypeKind::Bool)).unwrap_or(false)
+                        || matches!(init.kind, ExprKind::Bool(_));
+                    let tname = ty.as_ref().and_then(type_label);
+                    vars.insert(name.clone(), VarInfo { unit: u, is_int, is_str, is_list: false, is_bool, type_name: tname, list_len: None, owned: false, moved: false });
                 }
                 DomainEntry::Invariant { cond, .. } => {
                     invariants.push(cond.clone());
@@ -485,9 +547,24 @@ impl Checker {
         for s in &b.stmts {
             match s {
                 Stmt::Let(l) => self.check_let(l, env, vars, dec_ctx),
-                Stmt::Assign { name, index, value, span } => {
+                Stmt::Assign { name, index, field, value, span } => {
                     let u = self.check_expr_units(value, env, vars, dec_ctx, false);
-                    if let Some(idx) = index {
+                    if let Some(f) = field {
+                        if let Some(vi) = vars.get(name).cloned() {
+                            if let Some(sname) = &vi.type_name {
+                                if let Some(st) = self.structs.get(sname) {
+                                    if !st.fields.iter().any(|sf| sf.name == *f) {
+                                        self.diagnostics.push(Diagnostic::error(
+                                            "E216",
+                                            *span,
+                                            format!("struct '{}' has no field '{}'", sname, f),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        env.havoc(name);
+                    } else if let Some(idx) = index {
                         self.check_index_bounds(name, idx, env, vars, *span);
                     } else if let Some(vi) = vars.get(name).cloned() {
                         if vi.unit != Unit::NONE && u != Unit::NONE && vi.unit != u {
@@ -579,7 +656,7 @@ impl Checker {
                         lenv.assume(i);
                     }
                     let mut lvars = vars.clone();
-                    lvars.insert(var.clone(), VarInfo { unit: Unit::NONE, is_int: true, is_str: false, is_list: false, list_len: None, owned: false, moved: false });
+                    lvars.insert(var.clone(), VarInfo { unit: Unit::NONE, is_int: true, is_str: false, is_list: false, is_bool: false, type_name: None, list_len: None, owned: false, moved: false });
                     let _ = self.check_block(body, &mut lenv, &mut lvars, dec_ctx);
 
                     // H6: Reject moving any outer `own` variable inside a loop body
@@ -679,6 +756,11 @@ impl Checker {
                 }
                 Stmt::Expr { expr, .. } => {
                     let _ = self.check_expr_units(expr, env, vars, dec_ctx, false);
+                    if let ExprKind::If { cond, then_br, else_br: None } = &expr.kind {
+                        if block_always_returns(then_br) {
+                            env.assume(&negate_cond(cond));
+                        }
+                    }
                 }
             }
         }
@@ -815,6 +897,13 @@ impl Checker {
             env.assume(&eq);
         }
 
+        let is_bool = l.ty.as_ref().map(|t| matches!(t.kind, TypeKind::Bool)).unwrap_or(false)
+            || matches!(l.init.kind, ExprKind::Bool(_));
+        let type_name = l
+            .ty
+            .as_ref()
+            .and_then(|t| type_label(&self.resolve_type(t)))
+            .or_else(|| self.infer_expr_type_name(&l.init, vars));
         vars.insert(
             l.name.clone(),
             VarInfo {
@@ -822,6 +911,8 @@ impl Checker {
                 is_int,
                 is_str,
                 is_list,
+                is_bool,
+                type_name,
                 list_len,
                 owned: transferred_owned || l.ty.as_ref().map(|t| t.owned).unwrap_or(false),
                 moved: false,
@@ -870,11 +961,148 @@ impl Checker {
             ExprKind::Int(_, u) => u.map(|(unit, _)| unit).unwrap_or(Unit::NONE),
             ExprKind::Float(_, u) => u.map(|(unit, _)| unit).unwrap_or(Unit::NONE),
             ExprKind::Bool(_) | ExprKind::Str(_) | ExprKind::Range(_, _) | ExprKind::RangeInclusive(_, _) => Unit::NONE,
-            ExprKind::List(es) => {
+            ExprKind::List(es) | ExprKind::Tuple(es) => {
                 for e in es {
                     let _ = self.check_expr_units(e, env, vars, dec_ctx, false);
                 }
                 Unit::NONE
+            }
+            ExprKind::Map(entries) => {
+                for (k, v) in entries {
+                    let _ = self.check_expr_units(k, env, vars, dec_ctx, false);
+                    let _ = self.check_expr_units(v, env, vars, dec_ctx, false);
+                }
+                Unit::NONE
+            }
+            ExprKind::StructInit { name, fields } => {
+                let sdecl = self.structs.get(name).cloned();
+                if let Some(st) = sdecl {
+                    for (fname, fexpr) in fields {
+                        let fu = self.check_expr_units(fexpr, env, vars, dec_ctx, false);
+                        if let Some(def) = st.fields.iter().find(|sf| sf.name == *fname) {
+                            let expected_u = def.ty.unit.unwrap_or(Unit::NONE);
+                            if expected_u != Unit::NONE && fu != Unit::NONE && expected_u != fu {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "E202",
+                                    fexpr.span,
+                                    format!("unit mismatch for field '{}.{}': expected [{}], got [{}]", name, fname, expected_u, fu),
+                                ));
+                            }
+                        } else {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E216",
+                                fexpr.span,
+                                format!("struct '{}' has no field '{}'", name, fname),
+                            ));
+                        }
+                    }
+                    for def in &st.fields {
+                        if !fields.iter().any(|(fnm, _)| fnm == &def.name) {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E216",
+                                expr.span,
+                                format!("missing field '{}' in struct literal '{}'", def.name, name),
+                            ));
+                        }
+                    }
+                } else {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E216",
+                        expr.span,
+                        format!("unknown struct '{}'", name),
+                    ));
+                    for (_, fexpr) in fields {
+                        let _ = self.check_expr_units(fexpr, env, vars, dec_ctx, false);
+                    }
+                }
+                Unit::NONE
+            }
+            ExprKind::VariantInit { enum_name, variant, args } => {
+                let edecl = self.enums.get(enum_name).cloned();
+                if let Some(en) = edecl {
+                    if let Some(vd) = en.variants.iter().find(|v| v.name == *variant) {
+                        if args.len() != vd.payload.len() {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E217",
+                                expr.span,
+                                format!(
+                                    "variant '{}::{}' expects {} arg(s), got {}",
+                                    enum_name,
+                                    variant,
+                                    vd.payload.len(),
+                                    args.len()
+                                ),
+                            ));
+                        }
+                    } else {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E217",
+                            expr.span,
+                            format!("enum '{}' has no variant '{}'", enum_name, variant),
+                        ));
+                    }
+                } else {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E217",
+                        expr.span,
+                        format!("unknown enum '{}'", enum_name),
+                    ));
+                }
+                for a in args {
+                    let _ = self.check_expr_units(a, env, vars, dec_ctx, false);
+                }
+                Unit::NONE
+            }
+            ExprKind::Field { target, name } => {
+                let _ = self.check_expr_units(target, env, vars, dec_ctx, false);
+                if let Some(tname) = self.infer_expr_type_name(target, vars) {
+                    if let Some(st) = self.structs.get(&tname).cloned() {
+                        if let Some(sf) = st.fields.iter().find(|f| f.name == *name) {
+                            return sf.ty.unit.unwrap_or(Unit::NONE);
+                        } else {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E216",
+                                expr.span,
+                                format!("struct '{}' has no field '{}'", tname, name),
+                            ));
+                        }
+                    }
+                }
+                Unit::NONE
+            }
+            ExprKind::Try(inner) => {
+                let _ = self.check_expr_units(inner, env, vars, dec_ctx, false);
+                let ok_ret = self
+                    .post_ctx
+                    .as_ref()
+                    .and_then(|c| c.ret_type_name.as_deref())
+                    .map(|n| n == "Option" || n == "Result")
+                    .unwrap_or(false);
+                if !ok_ret {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E215",
+                        expr.span,
+                        "`?` requires enclosing function to return Option<T> or Result<T, E>",
+                    ));
+                }
+                Unit::NONE
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                let _ = self.check_expr_units(scrutinee, env, vars, dec_ctx, false);
+                let scrut_type = self.infer_expr_type_name(scrutinee, vars);
+                let scrut_is_bool = self.expr_is_bool(scrutinee, vars);
+                self.check_match_exhaustiveness(scrut_type.as_deref(), scrut_is_bool, arms, expr.span);
+                let mut ret_u = Unit::NONE;
+                for arm in arms {
+                    let mut aenv = env.clone();
+                    let mut avars = vars.clone();
+                    self.bind_pattern_vars(&arm.pat, &mut avars);
+                    let u = self.check_expr_units(&arm.body, &mut aenv, &mut avars, dec_ctx, consume_owned);
+                    if ret_u == Unit::NONE {
+                        ret_u = u;
+                    }
+                }
+                ret_u
             }
             ExprKind::Var(name) => {
                 if let Some(vi) = vars.get_mut(name) {
@@ -1411,6 +1639,9 @@ fn collect_expr_assigned(e: &Expr, out: &mut std::collections::BTreeSet<String>)
             collect_assigned_vars(then_br, out);
             if let Some(el) = else_br { collect_assigned_vars(el, out); }
         }
+        ExprKind::Match { arms, .. } => {
+            for a in arms { collect_expr_assigned(&a.body, out); }
+        }
         ExprKind::Block(b) => collect_assigned_vars(b, out),
         _ => {}
     }
@@ -1452,7 +1683,25 @@ fn collect_expr_calls(e: &Expr, out: &mut HashSet<String>) {
         }
         ExprKind::Unary { expr, .. } => collect_expr_calls(expr, out),
         ExprKind::Binary { lhs, rhs, .. } => { collect_expr_calls(lhs, out); collect_expr_calls(rhs, out); }
-        ExprKind::List(es) => { for x in es { collect_expr_calls(x, out); } }
+        ExprKind::List(es) | ExprKind::Tuple(es) => { for x in es { collect_expr_calls(x, out); } }
+        ExprKind::Map(entries) => {
+            for (k, v) in entries {
+                collect_expr_calls(k, out);
+                collect_expr_calls(v, out);
+            }
+        }
+        ExprKind::StructInit { fields, .. } => {
+            for (_, v) in fields { collect_expr_calls(v, out); }
+        }
+        ExprKind::VariantInit { args, .. } => {
+            for a in args { collect_expr_calls(a, out); }
+        }
+        ExprKind::Field { target, .. } => collect_expr_calls(target, out),
+        ExprKind::Try(inner) => collect_expr_calls(inner, out),
+        ExprKind::Match { scrutinee, arms } => {
+            collect_expr_calls(scrutinee, out);
+            for a in arms { collect_expr_calls(&a.body, out); }
+        }
         ExprKind::Index { target, index } => { collect_expr_calls(target, out); collect_expr_calls(index, out); }
         ExprKind::If { cond, then_br, else_br } => {
             collect_expr_calls(cond, out);
@@ -1461,6 +1710,178 @@ fn collect_expr_calls(e: &Expr, out: &mut HashSet<String>) {
         }
         ExprKind::Block(b) => collect_block_calls(b, out),
         _ => {}
+    }
+}
+
+impl Checker {
+    fn infer_expr_type_name(&self, e: &Expr, vars: &HashMap<String, VarInfo>) -> Option<String> {
+        match &e.kind {
+            ExprKind::Var(n) => {
+                if n == "None" && !vars.contains_key(n) {
+                    return Some("Option".into());
+                }
+                vars.get(n).and_then(|v| v.type_name.clone())
+            }
+            ExprKind::StructInit { name, .. } => Some(name.clone()),
+            ExprKind::VariantInit { enum_name, .. } => Some(enum_name.clone()),
+            ExprKind::NamedCall { name, .. } => {
+                if name == "Some" && !self.fn_sigs.contains_key(name) {
+                    Some("Option".into())
+                } else if (name == "Ok" || name == "Err") && !self.fn_sigs.contains_key(name) {
+                    Some("Result".into())
+                } else {
+                    self.fn_sigs.get(name).and_then(|s| s.ret_type_name.clone())
+                }
+            }
+            ExprKind::Field { target, name } => {
+                let tn = self.infer_expr_type_name(target, vars)?;
+                let st = self.structs.get(&tn)?;
+                let sf = st.fields.iter().find(|f| f.name == *name)?;
+                type_label(&self.resolve_type(&sf.ty))
+            }
+            _ => None,
+        }
+    }
+
+    fn expr_is_bool(&self, e: &Expr, vars: &HashMap<String, VarInfo>) -> bool {
+        match &e.kind {
+            ExprKind::Bool(_) => true,
+            ExprKind::Var(n) => vars.get(n).map(|v| v.is_bool).unwrap_or(false),
+            ExprKind::Unary { op: UnOp::Not, .. } => true,
+            ExprKind::Binary { op, .. } => matches!(
+                op,
+                BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+                    | BinOp::And | BinOp::Or | BinOp::Implies
+            ),
+            _ => false,
+        }
+    }
+
+    fn check_match_exhaustiveness(
+        &mut self,
+        scrut_type: Option<&str>,
+        scrut_is_bool: bool,
+        arms: &[MatchArm],
+        span: Span,
+    ) {
+        if arms.is_empty() {
+            self.diagnostics.push(Diagnostic::error("E214", span, "match expression must have at least one arm"));
+            return;
+        }
+        let enum_decl = scrut_type.and_then(|t| self.enums.get(t)).cloned();
+        let has_catch_all = arms.iter().any(|a| match &a.pat {
+            Pattern::Wildcard => true,
+            Pattern::Bind(name) => {
+                // If `name` matches a unit variant of the enum, treat it as that variant rather than a catch-all!
+                if let Some(en) = &enum_decl {
+                    !en.variants.iter().any(|v| v.name == *name && v.payload.is_empty())
+                } else {
+                    true
+                }
+            }
+            _ => false,
+        });
+        if has_catch_all {
+            return;
+        }
+
+        if let Some(en) = enum_decl {
+            let mut covered: HashSet<String> = HashSet::new();
+            for arm in arms {
+                match &arm.pat {
+                    Pattern::Variant { enum_name, variant, .. } => {
+                        if let Some(en_pat) = enum_name {
+                            if en_pat != &en.name {
+                                self.diagnostics.push(Diagnostic::error(
+                                    "E214",
+                                    arm.span,
+                                    format!("pattern enum '{}' does not match scrutinee enum '{}'", en_pat, en.name),
+                                ));
+                                continue;
+                            }
+                        }
+                        if !en.variants.iter().any(|v| v.name == *variant) {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E214",
+                                arm.span,
+                                format!("enum '{}' has no variant '{}'", en.name, variant),
+                            ));
+                        } else {
+                            covered.insert(variant.clone());
+                        }
+                    }
+                    Pattern::Bind(name) => {
+                        if en.variants.iter().any(|v| v.name == *name && v.payload.is_empty()) {
+                            covered.insert(name.clone());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let missing: Vec<String> = en
+                .variants
+                .iter()
+                .filter(|v| !covered.contains(&v.name))
+                .map(|v| format!("{}::{}", en.name, v.name))
+                .collect();
+            if !missing.is_empty() {
+                self.diagnostics.push(Diagnostic::error(
+                    "E214",
+                    span,
+                    format!("non-exhaustive match on enum '{}'; missing: {}", en.name, missing.join(", ")),
+                ));
+            }
+        } else if scrut_is_bool {
+            let has_t = arms.iter().any(|a| matches!(a.pat, Pattern::Bool(true)));
+            let has_f = arms.iter().any(|a| matches!(a.pat, Pattern::Bool(false)));
+            if !(has_t && has_f) {
+                self.diagnostics.push(Diagnostic::error(
+                    "E214",
+                    span,
+                    "non-exhaustive match on bool; cover both `true` and `false` or add `_`",
+                ));
+            }
+        } else {
+            self.diagnostics.push(Diagnostic::error(
+                "E214",
+                span,
+                "non-exhaustive match; add a wildcard `_` arm",
+            ));
+        }
+    }
+
+    fn bind_pattern_vars(&self, pat: &Pattern, vars: &mut HashMap<String, VarInfo>) {
+        match pat {
+            Pattern::Bind(name) => {
+                if name != "_" && name != "None" {
+                    vars.insert(
+                        name.clone(),
+                        VarInfo {
+                            unit: Unit::NONE,
+                            is_int: false,
+                            is_str: false,
+                            is_list: false,
+                            is_bool: false,
+                            type_name: None,
+                            list_len: None,
+                            owned: false,
+                            moved: false,
+                        },
+                    );
+                }
+            }
+            Pattern::Tuple(ps) | Pattern::Variant { args: ps, .. } => {
+                for p in ps {
+                    self.bind_pattern_vars(p, vars);
+                }
+            }
+            Pattern::Struct { fields, .. } => {
+                for (_, fp) in fields {
+                    self.bind_pattern_vars(fp, vars);
+                }
+            }
+            _ => {}
+        }
     }
 }
 

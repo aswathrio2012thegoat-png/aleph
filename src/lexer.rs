@@ -16,6 +16,10 @@ pub enum TokenKind {
     Pub,
     Out,
     Type,
+    Struct,
+    Enum,
+    Match,
+    Import,
     If,
     Else,
     For,
@@ -54,6 +58,7 @@ pub enum TokenKind {
     RBracket,
     Comma,
     Colon,
+    ColonColon,
     Semi,
     Dot,
     DotDot,
@@ -61,6 +66,7 @@ pub enum TokenKind {
     Arrow,
     FatArrow,
     Pipe,
+    Question,
 
     // Operators
     Plus,
@@ -284,6 +290,10 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, Diagnostic> {
                 "pub" => TokenKind::Pub,
                 "out" => TokenKind::Out,
                 "type" => TokenKind::Type,
+                "struct" => TokenKind::Struct,
+                "enum" => TokenKind::Enum,
+                "match" => TokenKind::Match,
+                "import" => TokenKind::Import,
                 "if" => TokenKind::If,
                 "else" => TokenKind::Else,
                 "for" => TokenKind::For,
@@ -332,6 +342,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, Diagnostic> {
         let next = if i + 1 < bytes.len() { Some(bytes[i + 1] as char) } else { None };
         let two = match (ch, next) {
             ('.', Some('.')) => Some(TokenKind::DotDot),
+            (':', Some(':')) => Some(TokenKind::ColonColon),
             ('+', Some('=')) => Some(TokenKind::PlusEq),
             ('-', Some('=')) => Some(TokenKind::MinusEq),
             ('*', Some('=')) => Some(TokenKind::StarEq),
@@ -366,6 +377,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, Diagnostic> {
             ';' => TokenKind::Semi,
             '.' => TokenKind::Dot,
             '|' => TokenKind::Pipe,
+            '?' => TokenKind::Question,
             '+' => TokenKind::Plus,
             '-' => TokenKind::Minus,
             '*' => TokenKind::Star,

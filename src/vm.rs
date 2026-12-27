@@ -1,6 +1,41 @@
 use crate::ast::*;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MapKey {
+    Int(i64),
+    Bool(bool),
+    Str(String),
+}
+
+impl MapKey {
+    pub fn from_value(v: &Value) -> Result<Self, String> {
+        match v {
+            Value::Int(i) => Ok(MapKey::Int(*i)),
+            Value::Bool(b) => Ok(MapKey::Bool(*b)),
+            Value::Str(s) => Ok(MapKey::Str(s.clone())),
+            other => Err(format!("map key must be int, bool, or str, got {}", other)),
+        }
+    }
+    pub fn to_value(&self) -> Value {
+        match self {
+            MapKey::Int(i) => Value::Int(*i),
+            MapKey::Bool(b) => Value::Bool(*b),
+            MapKey::Str(s) => Value::Str(s.clone()),
+        }
+    }
+}
+
+impl fmt::Display for MapKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            MapKey::Int(i) => write!(f, "{}", i),
+            MapKey::Bool(b) => write!(f, "{}", b),
+            MapKey::Str(s) => write!(f, "{}", s),
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum Value {
@@ -10,6 +45,10 @@ pub enum Value {
     Bool(bool),
     Str(String),
     List(Vec<Value>),
+    Tuple(Vec<Value>),
+    Map(BTreeMap<MapKey, Value>),
+    Struct { name: String, fields: BTreeMap<String, Value> },
+    Enum { enum_name: String, variant: String, args: Vec<Value> },
     Void,
 }
 
@@ -51,6 +90,37 @@ impl Value {
     }
 }
 
+fn values_eq(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Int(x), Value::Int(y)) => x == y,
+        (Value::BigInt(x), Value::BigInt(y)) => x == y,
+        (Value::Int(x), Value::BigInt(y)) => *x >= 0 && (*x as u128) == *y,
+        (Value::BigInt(x), Value::Int(y)) => *y >= 0 && *x == (*y as u128),
+        (Value::Num(x), Value::Num(y)) => x == y,
+        (Value::Int(x), Value::Num(y)) => (*x as f64) == *y,
+        (Value::Num(x), Value::Int(y)) => *x == (*y as f64),
+        (Value::Bool(x), Value::Bool(y)) => x == y,
+        (Value::Str(x), Value::Str(y)) => x == y,
+        (Value::Void, Value::Void) => true,
+        (Value::List(x), Value::List(y)) | (Value::Tuple(x), Value::Tuple(y)) => {
+            x.len() == y.len() && x.iter().zip(y.iter()).all(|(p, q)| values_eq(p, q))
+        }
+        (Value::Map(x), Value::Map(y)) => {
+            x.len() == y.len() && x.iter().all(|(k, v)| y.get(k).map(|yv| values_eq(v, yv)).unwrap_or(false))
+        }
+        (Value::Struct { name: n1, fields: f1 }, Value::Struct { name: n2, fields: f2 }) => {
+            n1 == n2
+                && f1.len() == f2.len()
+                && f1.iter().all(|(k, v)| f2.get(k).map(|fv| values_eq(v, fv)).unwrap_or(false))
+        }
+        (
+            Value::Enum { enum_name: e1, variant: v1, args: a1 },
+            Value::Enum { enum_name: e2, variant: v2, args: a2 },
+        ) => e1 == e2 && v1 == v2 && a1.len() == a2.len() && a1.iter().zip(a2.iter()).all(|(p, q)| values_eq(p, q)),
+        _ => false,
+    }
+}
+
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -73,6 +143,42 @@ impl fmt::Display for Value {
                 }
                 write!(f, "]")
             }
+            Value::Tuple(vs) => {
+                write!(f, "(")?;
+                for (i, v) in vs.iter().enumerate() {
+                    if i > 0 { write!(f, ", ")?; }
+                    write!(f, "{}", v)?;
+                }
+                write!(f, ")")
+            }
+            Value::Map(m) => {
+                write!(f, "{{")?;
+                for (i, (k, v)) in m.iter().enumerate() {
+                    if i > 0 { write!(f, ", ")?; }
+                    write!(f, "{}: {}", k, v)?;
+                }
+                write!(f, "}}")
+            }
+            Value::Struct { name, fields } => {
+                write!(f, "{} {{ ", name)?;
+                for (i, (k, v)) in fields.iter().enumerate() {
+                    if i > 0 { write!(f, ", ")?; }
+                    write!(f, "{}: {}", k, v)?;
+                }
+                write!(f, " }}")
+            }
+            Value::Enum { enum_name, variant, args } => {
+                write!(f, "{}::{}", enum_name, variant)?;
+                if !args.is_empty() {
+                    write!(f, "(")?;
+                    for (i, a) in args.iter().enumerate() {
+                        if i > 0 { write!(f, ", ")?; }
+                        write!(f, "{}", a)?;
+                    }
+                    write!(f, ")")?;
+                }
+                Ok(())
+            }
             Value::Void => write!(f, "void"),
         }
     }
@@ -87,6 +193,15 @@ enum Op {
     LoadGlobal(String),
     StoreGlobal(String),
     MakeList(usize),
+    MakeTuple(usize),
+    MakeMap(usize),
+    MakeStruct(String, Vec<String>),
+    MakeVariant(String, String, usize),
+    GetField(String),
+    SetField(usize, String),
+    TryUnwrap,
+    TestAndBindPat(Pattern, Vec<(String, usize)>),
+    Panic(String),
     IndexGet,
     IndexSet(usize),
     Neg,
@@ -114,6 +229,7 @@ struct CompiledFn {
 
 struct Compiler<'a> {
     locals: HashMap<String, usize>,
+    max_locals: usize,
     fn_indices: &'a HashMap<String, usize>,
     code: Vec<Op>,
 }
@@ -124,11 +240,13 @@ impl<'a> Compiler<'a> {
         for (i, p) in params.iter().enumerate() {
             locals.insert(p.name.clone(), i);
         }
-        Self { locals, fn_indices, code: Vec::new() }
+        let max_locals = locals.len();
+        Self { locals, max_locals, fn_indices, code: Vec::new() }
     }
 
     fn alloc_local(&mut self, name: &str) -> usize {
-        let idx = self.locals.len();
+        let idx = self.max_locals;
+        self.max_locals += 1;
         self.locals.insert(name.to_string(), idx);
         idx
     }
@@ -160,8 +278,15 @@ impl<'a> Compiler<'a> {
                     self.code.push(Op::Store(slot));
                 }
             }
-            Stmt::Assign { name, index, value, .. } => {
-                if let Some(idx_e) = index {
+            Stmt::Assign { name, index, field, value, .. } => {
+                if let Some(f) = field {
+                    self.compile_expr(value);
+                    if let Some(&slot) = self.locals.get(name) {
+                        self.code.push(Op::SetField(slot, f.clone()));
+                    } else {
+                        self.code.push(Op::Panic(format!("cannot mutate field on non-local '{}'", name)));
+                    }
+                } else if let Some(idx_e) = index {
                     self.compile_expr(idx_e);
                     self.compile_expr(value);
                     if let Some(&slot) = self.locals.get(name) {
@@ -268,6 +393,12 @@ impl<'a> Compiler<'a> {
                     self.code.push(Op::Push(Value::Num(std::f64::consts::TAU)));
                 } else if n == "e" {
                     self.code.push(Op::Push(Value::Num(std::f64::consts::E)));
+                } else if n == "None" {
+                    self.code.push(Op::Push(Value::Enum {
+                        enum_name: "Option".into(),
+                        variant: "None".into(),
+                        args: Vec::new(),
+                    }));
                 } else {
                     self.code.push(Op::LoadGlobal(n.clone()));
                 }
@@ -277,6 +408,72 @@ impl<'a> Compiler<'a> {
                     self.compile_expr(x);
                 }
                 self.code.push(Op::MakeList(es.len()));
+            }
+            ExprKind::Tuple(es) => {
+                for x in es {
+                    self.compile_expr(x);
+                }
+                self.code.push(Op::MakeTuple(es.len()));
+            }
+            ExprKind::Map(entries) => {
+                for (k, v) in entries {
+                    self.compile_expr(k);
+                    self.compile_expr(v);
+                }
+                self.code.push(Op::MakeMap(entries.len()));
+            }
+            ExprKind::StructInit { name, fields } => {
+                let mut fnames = Vec::with_capacity(fields.len());
+                for (k, v) in fields {
+                    fnames.push(k.clone());
+                    self.compile_expr(v);
+                }
+                self.code.push(Op::MakeStruct(name.clone(), fnames));
+            }
+            ExprKind::VariantInit { enum_name, variant, args } => {
+                for a in args {
+                    self.compile_expr(a);
+                }
+                self.code.push(Op::MakeVariant(enum_name.clone(), variant.clone(), args.len()));
+            }
+            ExprKind::Field { target, name } => {
+                self.compile_expr(target);
+                self.code.push(Op::GetField(name.clone()));
+            }
+            ExprKind::Try(inner) => {
+                self.compile_expr(inner);
+                self.code.push(Op::TryUnwrap);
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                self.compile_expr(scrutinee);
+                let s_slot = self.alloc_local(&format!("__match_{}", self.code.len()));
+                self.code.push(Op::Store(s_slot));
+                let mut end_jumps = Vec::new();
+                for arm in arms {
+                    let saved_locals = self.locals.clone();
+                    let mut bind_names = Vec::new();
+                    collect_pat_binds(&arm.pat, &mut bind_names);
+                    let mut binds = Vec::new();
+                    for bn in bind_names {
+                        let slot = self.alloc_local(&bn);
+                        binds.push((bn, slot));
+                    }
+                    self.code.push(Op::Load(s_slot));
+                    self.code.push(Op::TestAndBindPat(arm.pat.clone(), binds));
+                    let next_arm = self.code.len();
+                    self.code.push(Op::JumpIfFalse(0));
+                    self.compile_expr(&arm.body);
+                    end_jumps.push(self.code.len());
+                    self.code.push(Op::Jump(0));
+                    let next_pos = self.code.len();
+                    self.code[next_arm] = Op::JumpIfFalse(next_pos);
+                    self.locals = saved_locals;
+                }
+                self.code.push(Op::Panic("non-exhaustive match at runtime".into()));
+                let end_pos = self.code.len();
+                for j in end_jumps {
+                    self.code[j] = Op::Jump(end_pos);
+                }
             }
             ExprKind::Index { target, index } => {
                 self.compile_expr(target);
@@ -410,7 +607,7 @@ pub fn run_program(prog: &Program) -> Result<VmResult, String> {
             params: f.params.iter().map(|p| p.name.clone()).collect(),
             param_bounds,
             has_param_bounds,
-            locals_count: c.locals.len(),
+            locals_count: c.max_locals,
             code: c.code,
         });
     }
@@ -434,7 +631,7 @@ pub fn run_program(prog: &Program) -> Result<VmResult, String> {
                 params: Vec::new(),
                 param_bounds: Vec::new(),
                 has_param_bounds: false,
-                locals_count: c.locals.len(),
+                locals_count: c.max_locals,
                 code: c.code,
             });
             let v = exec_entry(
@@ -572,28 +769,173 @@ fn exec_entry(
                 let elems: Vec<Value> = stack.drain(start..).collect();
                 stack.push(Value::List(elems));
             }
+            Op::MakeTuple(k) => {
+                let start = stack.len().checked_sub(*k).ok_or("stack underflow")?;
+                let elems: Vec<Value> = stack.drain(start..).collect();
+                stack.push(Value::Tuple(elems));
+            }
+            Op::MakeMap(k) => {
+                let need = (*k).checked_mul(2).ok_or("map literal too large")?;
+                let start = stack.len().checked_sub(need).ok_or("stack underflow")?;
+                let flat: Vec<Value> = stack.drain(start..).collect();
+                let mut m = BTreeMap::new();
+                for pair in flat.chunks_exact(2) {
+                    let key = MapKey::from_value(&pair[0])?;
+                    m.insert(key, pair[1].clone());
+                }
+                stack.push(Value::Map(m));
+            }
+            Op::MakeStruct(name, fnames) => {
+                let start = stack.len().checked_sub(fnames.len()).ok_or("stack underflow")?;
+                let vals: Vec<Value> = stack.drain(start..).collect();
+                let mut fields = BTreeMap::new();
+                for (k, v) in fnames.iter().zip(vals.into_iter()) {
+                    fields.insert(k.clone(), v);
+                }
+                stack.push(Value::Struct { name: name.clone(), fields });
+            }
+            Op::MakeVariant(enum_name, variant, k) => {
+                let start = stack.len().checked_sub(*k).ok_or("stack underflow")?;
+                let args: Vec<Value> = stack.drain(start..).collect();
+                stack.push(Value::Enum {
+                    enum_name: enum_name.clone(),
+                    variant: variant.clone(),
+                    args,
+                });
+            }
+            Op::GetField(fname) => {
+                let obj = stack.pop().ok_or("stack underflow")?;
+                match obj {
+                    Value::Struct { name, fields } => {
+                        let v = fields
+                            .get(fname)
+                            .cloned()
+                            .ok_or_else(|| format!("struct '{}' has no field '{}'", name, fname))?;
+                        stack.push(v);
+                    }
+                    Value::Tuple(vs) => {
+                        let idx = fname
+                            .parse::<usize>()
+                            .map_err(|_| format!("invalid tuple field '.{}'", fname))?;
+                        let v = vs
+                            .get(idx)
+                            .cloned()
+                            .ok_or_else(|| format!("tuple index {} out of bounds (len {})", idx, vs.len()))?;
+                        stack.push(v);
+                    }
+                    Value::Map(m) => {
+                        let v = m
+                            .get(&MapKey::Str(fname.clone()))
+                            .cloned()
+                            .ok_or_else(|| format!("map has no key '{}'", fname))?;
+                        stack.push(v);
+                    }
+                    other => return Err(format!("cannot access field '.{}' on {}", fname, other)),
+                }
+            }
+            Op::SetField(slot, fname) => {
+                let val = stack.pop().ok_or("stack underflow")?;
+                match &mut locals[bp + *slot] {
+                    Value::Struct { name, fields } => {
+                        if !fields.contains_key(fname) {
+                            return Err(format!("struct '{}' has no field '{}'", name, fname));
+                        }
+                        fields.insert(fname.clone(), val);
+                    }
+                    Value::Map(m) => {
+                        m.insert(MapKey::Str(fname.clone()), val);
+                    }
+                    other => return Err(format!("cannot assign field '.{}' on {}", fname, other)),
+                }
+            }
+            Op::TryUnwrap => {
+                let v = stack.pop().ok_or("stack underflow")?;
+                match v {
+                    Value::Enum { enum_name, variant, args }
+                        if (enum_name == "Option" && variant == "Some")
+                            || (enum_name == "Result" && variant == "Ok") =>
+                    {
+                        stack.push(args.into_iter().next().unwrap_or(Value::Void));
+                    }
+                    Value::Enum { enum_name, variant, args }
+                        if (enum_name == "Option" && variant == "None")
+                            || (enum_name == "Result" && variant == "Err") =>
+                    {
+                        let rv = Value::Enum { enum_name, variant, args };
+                        locals.truncate(bp);
+                        stack.truncate(sp);
+                        if let Some(caller) = frames.pop() {
+                            cur_fn = caller.fn_idx;
+                            ip = caller.ip;
+                            bp = caller.bp;
+                            sp = caller.sp;
+                            code = &fns[cur_fn].code;
+                            stack.push(rv);
+                        } else {
+                            return Ok(rv);
+                        }
+                    }
+                    other => return Err(format!("`?` expects Option or Result, got {}", other)),
+                }
+            }
+            Op::TestAndBindPat(pat, binds) => {
+                let v = stack.pop().ok_or("stack underflow")?;
+                let mut matched_vals: Vec<(String, Value)> = Vec::new();
+                if match_pattern(pat, &v, &mut matched_vals) {
+                    for (bname, slot) in binds {
+                        if let Some((_, mv)) = matched_vals.iter().find(|(k, _)| k == bname) {
+                            locals[bp + *slot] = mv.clone();
+                        }
+                    }
+                    stack.push(Value::Bool(true));
+                } else {
+                    stack.push(Value::Bool(false));
+                }
+            }
+            Op::Panic(msg) => return Err(msg.clone()),
             Op::IndexGet => {
-                let idx = stack.pop().ok_or("stack underflow")?.as_i128()?;
-                let list = stack.pop().ok_or("stack underflow")?;
-                match list {
+                let idx_val = stack.pop().ok_or("stack underflow")?;
+                let target = stack.pop().ok_or("stack underflow")?;
+                match target {
                     Value::List(vs) => {
+                        let idx = idx_val.as_i128()?;
                         if idx < 0 || idx as usize >= vs.len() {
                             return Err(format!("index {} out of bounds (len {})", idx, vs.len()));
                         }
                         stack.push(vs[idx as usize].clone());
+                    }
+                    Value::Tuple(vs) => {
+                        let idx = idx_val.as_i128()?;
+                        if idx < 0 || idx as usize >= vs.len() {
+                            return Err(format!("tuple index {} out of bounds (len {})", idx, vs.len()));
+                        }
+                        stack.push(vs[idx as usize].clone());
+                    }
+                    Value::Map(m) => {
+                        let key = MapKey::from_value(&idx_val)?;
+                        let v = m
+                            .get(&key)
+                            .cloned()
+                            .ok_or_else(|| format!("map key '{}' not found", key))?;
+                        stack.push(v);
                     }
                     other => return Err(format!("cannot index {}", other)),
                 }
             }
             Op::IndexSet(slot) => {
                 let val = stack.pop().ok_or("stack underflow")?;
-                let idx = stack.pop().ok_or("stack underflow")?.as_i128()?;
+                let idx_val = stack.pop().ok_or("stack underflow")?;
                 match &mut locals[bp + *slot] {
                     Value::List(vs) => {
+                        let idx = idx_val.as_i128()?;
                         if idx < 0 || idx as usize >= vs.len() {
                             return Err(format!("index {} out of bounds (len {})", idx, vs.len()));
                         }
                         vs[idx as usize] = val;
+                    }
+                    Value::Map(m) => {
+                        let key = MapKey::from_value(&idx_val)?;
+                        m.insert(key, val);
                     }
                     other => return Err(format!("cannot index-assign {}", other)),
                 }
@@ -686,24 +1028,8 @@ fn exec_entry(
                         }
                         _ => Value::Num(lhs.as_num()?.powf(rhs.as_num()?)),
                     },
-                    BinOp::Eq => match (&lhs, &rhs) {
-                        (Value::Int(a), Value::Int(b)) => Value::Bool(a == b),
-                        (Value::Str(a), Value::Str(b)) => Value::Bool(a == b),
-                        (Value::Bool(a), Value::Bool(b)) => Value::Bool(a == b),
-                        (Value::BigInt(a), Value::BigInt(b)) => Value::Bool(a == b),
-                        (Value::Int(a), Value::BigInt(b)) => Value::Bool(*a >= 0 && (*a as u128) == *b),
-                        (Value::BigInt(a), Value::Int(b)) => Value::Bool(*b >= 0 && *a == (*b as u128)),
-                        _ => Value::Bool(lhs.as_num()? == rhs.as_num()?),
-                    },
-                    BinOp::Ne => match (&lhs, &rhs) {
-                        (Value::Int(a), Value::Int(b)) => Value::Bool(a != b),
-                        (Value::Str(a), Value::Str(b)) => Value::Bool(a != b),
-                        (Value::Bool(a), Value::Bool(b)) => Value::Bool(a != b),
-                        (Value::BigInt(a), Value::BigInt(b)) => Value::Bool(a != b),
-                        (Value::Int(a), Value::BigInt(b)) => Value::Bool(*a < 0 || (*a as u128) != *b),
-                        (Value::BigInt(a), Value::Int(b)) => Value::Bool(*b < 0 || *a != (*b as u128)),
-                        _ => Value::Bool(lhs.as_num()? != rhs.as_num()?),
-                    },
+                    BinOp::Eq => Value::Bool(values_eq(&lhs, &rhs)),
+                    BinOp::Ne => Value::Bool(!values_eq(&lhs, &rhs)),
                     BinOp::Lt => match (&lhs, &rhs) {
                         (Value::Int(a), Value::Int(b)) => Value::Bool(a < b),
                         (Value::BigInt(a), Value::BigInt(b)) => Value::Bool(a < b),
@@ -839,9 +1165,10 @@ fn call_builtin(name: &str, args: &[Value], outputs: &mut Vec<String>) -> Result
         }
         "pow" => Ok(Value::Num(args[0].as_num()?.powf(args[1].as_num()?))),
         "len" => match &args[0] {
-            Value::List(vs) => Ok(Value::Int(vs.len() as i64)),
+            Value::List(vs) | Value::Tuple(vs) => Ok(Value::Int(vs.len() as i64)),
+            Value::Map(m) => Ok(Value::Int(m.len() as i64)),
             Value::Str(s) => Ok(Value::Int(s.chars().count() as i64)),
-            _ => Err("len expects list or string".into()),
+            _ => Err("len expects list, tuple, map, or string".into()),
         },
         // ── Native Mathematics & Logic Engine builtins (exact integers!) ──
         "is_prime" => {
@@ -1013,7 +1340,196 @@ fn call_builtin(name: &str, args: &[Value], outputs: &mut Vec<String>) -> Result
             let label = args.first().map(|v| format!("{}", v)).unwrap_or_else(|| "unnamed".into());
             Err(format!("cannot execute incomplete hole(\"{}\")", label))
         }
+        "Some" => {
+            if args.len() != 1 { return Err("Some expects 1 arg".into()); }
+            Ok(Value::Enum { enum_name: "Option".into(), variant: "Some".into(), args: vec![args[0].clone()] })
+        }
+        "Ok" => {
+            if args.len() != 1 { return Err("Ok expects 1 arg".into()); }
+            Ok(Value::Enum { enum_name: "Result".into(), variant: "Ok".into(), args: vec![args[0].clone()] })
+        }
+        "Err" => {
+            if args.len() != 1 { return Err("Err expects 1 arg".into()); }
+            Ok(Value::Enum { enum_name: "Result".into(), variant: "Err".into(), args: vec![args[0].clone()] })
+        }
+        "is_some" => match args.first() {
+            Some(Value::Enum { enum_name, variant, .. }) => Ok(Value::Bool(enum_name == "Option" && variant == "Some")),
+            _ => Ok(Value::Bool(false)),
+        },
+        "is_none" => match args.first() {
+            Some(Value::Enum { enum_name, variant, .. }) => Ok(Value::Bool(enum_name == "Option" && variant == "None")),
+            _ => Ok(Value::Bool(false)),
+        },
+        "is_ok" => match args.first() {
+            Some(Value::Enum { enum_name, variant, .. }) => Ok(Value::Bool(enum_name == "Result" && variant == "Ok")),
+            _ => Ok(Value::Bool(false)),
+        },
+        "is_err" => match args.first() {
+            Some(Value::Enum { enum_name, variant, .. }) => Ok(Value::Bool(enum_name == "Result" && variant == "Err")),
+            _ => Ok(Value::Bool(false)),
+        },
+        "unwrap" => match args.first() {
+            Some(Value::Enum { enum_name, variant, args: va })
+                if (enum_name == "Option" && variant == "Some")
+                    || (enum_name == "Result" && variant == "Ok") =>
+            {
+                Ok(va.first().cloned().unwrap_or(Value::Void))
+            }
+            Some(other) => Err(format!("unwrap failed on {}", other)),
+            None => Err("unwrap expects 1 arg".into()),
+        },
+        "unwrap_or" => {
+            if args.len() != 2 { return Err("unwrap_or expects 2 args".into()); }
+            match &args[0] {
+                Value::Enum { enum_name, variant, args: va }
+                    if (enum_name == "Option" && variant == "Some")
+                        || (enum_name == "Result" && variant == "Ok") =>
+                {
+                    Ok(va.first().cloned().unwrap_or(Value::Void))
+                }
+                _ => Ok(args[1].clone()),
+            }
+        }
+        "keys" => match args.first() {
+            Some(Value::Map(m)) => Ok(Value::List(m.keys().map(|k| k.to_value()).collect())),
+            _ => Err("keys expects a map".into()),
+        },
+        "values" => match args.first() {
+            Some(Value::Map(m)) => Ok(Value::List(m.values().cloned().collect())),
+            _ => Err("values expects a map".into()),
+        },
+        "has_key" | "has" => {
+            if args.len() != 2 { return Err("has_key expects (map, key)".into()); }
+            match &args[0] {
+                Value::Map(m) => Ok(Value::Bool(m.contains_key(&MapKey::from_value(&args[1])?))),
+                _ => Err("has_key expects a map".into()),
+            }
+        }
+        "map_get" | "get" => {
+            if args.len() < 2 { return Err("map_get expects (map, key[, default])".into()); }
+            match &args[0] {
+                Value::Map(m) => {
+                    let k = MapKey::from_value(&args[1])?;
+                    if args.len() >= 3 {
+                        Ok(m.get(&k).cloned().unwrap_or_else(|| args[2].clone()))
+                    } else {
+                        match m.get(&k) {
+                            Some(v) => Ok(Value::Enum {
+                                enum_name: "Option".into(),
+                                variant: "Some".into(),
+                                args: vec![v.clone()],
+                            }),
+                            None => Ok(Value::Enum {
+                                enum_name: "Option".into(),
+                                variant: "None".into(),
+                                args: Vec::new(),
+                            }),
+                        }
+                    }
+                }
+                _ => Err("map_get expects a map".into()),
+            }
+        }
+        "map_set" | "set" => {
+            if args.len() != 3 { return Err("map_set expects (map, key, value)".into()); }
+            match &args[0] {
+                Value::Map(m) => {
+                    let mut m2 = m.clone();
+                    m2.insert(MapKey::from_value(&args[1])?, args[2].clone());
+                    Ok(Value::Map(m2))
+                }
+                _ => Err("map_set expects a map".into()),
+            }
+        }
+        "map_remove" | "remove" => {
+            if args.len() != 2 { return Err("map_remove expects (map, key)".into()); }
+            match &args[0] {
+                Value::Map(m) => {
+                    let mut m2 = m.clone();
+                    m2.remove(&MapKey::from_value(&args[1])?);
+                    Ok(Value::Map(m2))
+                }
+                _ => Err("map_remove expects a map".into()),
+            }
+        }
         "consume" | "close" | "free" | "drop" => Ok(Value::Void),
         other => Err(format!("unknown function '{}'", other)),
+    }
+}
+
+fn collect_pat_binds(pat: &Pattern, out: &mut Vec<String>) {
+    match pat {
+        Pattern::Bind(name) => {
+            if name != "_" && name != "None" && !out.contains(name) {
+                // Skip capitalized names ONLY when matched as unit variants at runtime;
+                // allocating a slot is harmless even if unused.
+                out.push(name.clone());
+            }
+        }
+        Pattern::Tuple(ps) | Pattern::Variant { args: ps, .. } => {
+            for p in ps {
+                collect_pat_binds(p, out);
+            }
+        }
+        Pattern::Struct { fields, .. } => {
+            for (_, fp) in fields {
+                collect_pat_binds(fp, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn match_pattern(pat: &Pattern, val: &Value, binds: &mut Vec<(String, Value)>) -> bool {
+    match pat {
+        Pattern::Wildcard => true,
+        Pattern::Bind(name) => {
+            if let Value::Enum { variant, args, .. } = val {
+                if args.is_empty() && name == variant && name.chars().next().map(|c| c.is_ascii_uppercase()).unwrap_or(false) {
+                    return true;
+                }
+            }
+            if name.chars().next().map(|c| c.is_ascii_uppercase()).unwrap_or(false) {
+                if let Value::Enum { args, .. } = val {
+                    if args.is_empty() {
+                        // Do not let a mismatched capitalized unit variant act as a catch-all binding!
+                        return false;
+                    }
+                }
+            }
+            binds.push((name.clone(), val.clone()));
+            true
+        }
+        Pattern::Int(i) => matches!(val, Value::Int(v) if v == i),
+        Pattern::Bool(b) => matches!(val, Value::Bool(v) if v == b),
+        Pattern::Str(s) => matches!(val, Value::Str(v) if v == s),
+        Pattern::Tuple(ps) => match val {
+            Value::Tuple(vs) if vs.len() == ps.len() => {
+                ps.iter().zip(vs.iter()).all(|(p, v)| match_pattern(p, v, binds))
+            }
+            _ => false,
+        },
+        Pattern::Variant { enum_name, variant, args: pargs } => match val {
+            Value::Enum { enum_name: ven, variant: vv, args: vargs } => {
+                if let Some(en) = enum_name {
+                    if en != ven {
+                        return false;
+                    }
+                }
+                vv == variant
+                    && pargs.len() == vargs.len()
+                    && pargs.iter().zip(vargs.iter()).all(|(p, v)| match_pattern(p, v, binds))
+            }
+            _ => false,
+        },
+        Pattern::Struct { name, fields } => match val {
+            Value::Struct { name: sn, fields: sfields } if sn == name => fields.iter().all(|(fk, fp)| {
+                sfields
+                    .get(fk)
+                    .map(|fv| match_pattern(fp, fv, binds))
+                    .unwrap_or(false)
+            }),
+            _ => false,
+        },
     }
 }

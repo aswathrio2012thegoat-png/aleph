@@ -9,6 +9,7 @@ mod lexer;
 mod logic;
 mod math;
 mod mcp;
+mod modules;
 mod parser;
 mod printer;
 mod prover;
@@ -28,6 +29,8 @@ mod tests_engine;
 mod tests_adversarial;
 #[cfg(test)]
 mod tests_v07;
+#[cfg(test)]
+mod tests_v08;
 
 use ast::{DomainKind, Item};
 use printer::{estimate_tokens, format_program, pack_ai, unpack_ai};
@@ -188,8 +191,8 @@ fn find_opt(args: &[String], flag: &str) -> Option<String> {
 
 fn read_parse(path: &str) -> Result<(String, ast::Program), String> {
     let src = fs::read_to_string(path).map_err(|e| format!("failed to read '{}': {}", path, e))?;
-    let prog = parser::parse(&src).map_err(|d| d.to_string())?;
-    Ok((src, prog))
+    let resolved = modules::resolve_file(Path::new(path)).map_err(|d| d.to_string())?;
+    Ok((src, resolved.program))
 }
 
 fn print_report(report: &types::VerificationReport, verbose: bool) {

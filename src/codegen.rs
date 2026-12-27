@@ -19,6 +19,7 @@ enum CType {
     Bool,
     Str,
     Void,
+    Any,
 }
 
 fn type_of_expr(t: &TypeExpr) -> CType {
@@ -28,7 +29,7 @@ fn type_of_expr(t: &TypeExpr) -> CType {
         TypeKind::Bool => CType::Bool,
         TypeKind::Str => CType::Str,
         TypeKind::UnitVoid => CType::Void,
-        _ => CType::Float,
+        TypeKind::List(_) | TypeKind::Map(_, _) | TypeKind::Option(_) | TypeKind::Result(_, _) | TypeKind::Tuple(_) | TypeKind::Named(_) | TypeKind::Any => CType::Any,
     }
 }
 
@@ -177,6 +178,7 @@ static int64_t aleph_pow_i64(int64_t base, int64_t exp) {
         CType::Bool => "bool",
         CType::Str => "const char*",
         CType::Void => "void",
+        CType::Any => "void* /* unsupported aggregate */",
     };
 
     // Forward declarations
@@ -312,6 +314,7 @@ fn c_emit_block(
         CType::Bool => "bool",
         CType::Str => "const char*",
         CType::Void => "void",
+        CType::Any => "void* /* unsupported aggregate */",
     };
     for s in &b.stmts {
         match s {
@@ -422,6 +425,7 @@ fn aleph_gcd(mut a: i64, mut b: i64) -> i64 {
         CType::Bool => "bool",
         CType::Str => "&'static str",
         CType::Void => "()",
+        CType::Any => "/* unsupported aggregate */ ()",
     };
 
     for it in &prog.items {
@@ -620,6 +624,7 @@ def _aleph_idiv(a: int, b: int) -> int:
         CType::Bool => "bool",
         CType::Str => "str",
         CType::Void => "None",
+        CType::Any => "object",
     };
     let mut has_main = false;
     for it in &prog.items {
@@ -793,6 +798,7 @@ pub fn emit_typescript(prog: &Program) -> Result<String, String> {
         CType::Bool => "boolean",
         CType::Str => "string",
         CType::Void => "void",
+        CType::Any => "unknown",
     };
     let mut has_main = false;
     for it in &prog.items {

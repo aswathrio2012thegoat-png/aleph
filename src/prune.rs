@@ -180,7 +180,7 @@ pub fn distill_program(prog: &Program, orig_src: &str) -> DistillReport {
             Item::TypeAlias(t) => {
                 alias_map.insert(t.name.clone(), idx);
             }
-            Item::Prove(_) | Item::Domain(_) => {
+            Item::Prove(_) | Item::Domain(_) | Item::Struct(_) | Item::Enum(_) | Item::Import(_) => {
                 if live_items.insert(idx) {
                     worklist.push(idx);
                 }
@@ -304,7 +304,7 @@ fn distill_block(
                 nl.init = si;
                 stmts.push(Stmt::Let(nl));
             }
-            Stmt::Assign { name, index, value, span } => {
+            Stmt::Assign { name, index, field, value, span } => {
                 let (sv, r) = simplify_expr(value);
                 if let Some(why) = r {
                     findings.push(PruneFinding {
@@ -319,6 +319,7 @@ fn distill_block(
                 stmts.push(Stmt::Assign {
                     name: name.clone(),
                     index: index.clone(),
+                    field: field.clone(),
                     value: sv,
                     span: *span,
                 });
@@ -634,7 +635,7 @@ fn distill_block(
                 });
                 continue;
             }
-            Stmt::Assign { name, index: None, value, span } if is_pure_expr(value) && !live_vars.contains(name) => {
+            Stmt::Assign { name, index: None, field: None, value, span } if is_pure_expr(value) && !live_vars.contains(name) => {
                 // Only safe for local mutable vars, NOT domain state!
                 if !owner_is_action(owner, name) {
                     findings.push(PruneFinding {
@@ -858,9 +859,10 @@ fn subst_stmt_expr(s: Stmt, old: &str, new_e: &Expr) -> Stmt {
     let rep = |e: Expr| crate::types::subst_expr(&e, old, new_e);
     match s {
         Stmt::Let(mut l) => { l.init = rep(l.init); Stmt::Let(l) }
-        Stmt::Assign { name, index, value, span } => Stmt::Assign {
+        Stmt::Assign { name, index, field, value, span } => Stmt::Assign {
             name,
             index: index.map(rep),
+            field,
             value: rep(value),
             span,
         },
@@ -888,6 +890,15 @@ fn collect_item_refs(item: &Item, out: &mut HashSet<String>) {
             collect_expr_refs(&p.goal, out);
         }
         Item::TypeAlias(t) => collect_type_refs(&t.ty, out),
+        Item::Struct(st) => {
+            for f in &st.fields { collect_type_refs(&f.ty, out); }
+        }
+        Item::Enum(en) => {
+            for v in &en.variants {
+                for p in &v.payload { collect_type_refs(p, out); }
+            }
+        }
+        Item::Import(_) => {}
         Item::GlobalLet(l) => {
             if let Some(t) = &l.ty { collect_type_refs(t, out); }
             collect_expr_refs(&l.init, out);
@@ -968,14 +979,34 @@ fn collect_expr_refs(e: &Expr, out: &mut HashSet<String>) {
             collect_expr_refs(target, out);
             collect_expr_refs(index, out);
         }
-        ExprKind::List(es) => { for x in es { collect_expr_refs(x, out); } }
+        ExprKind::List(es) | ExprKind::Tuple(es) => { for x in es { collect_expr_refs(x, out); } }
+        ExprKind::Map(entries) => {
+            for (k, v) in entries {
+                collect_expr_refs(k, out);
+                collect_expr_refs(v, out);
+            }
+        }
+        ExprKind::StructInit { name, fields } => {
+            out.insert(name.clone());
+            for (_, v) in fields { collect_expr_refs(v, out); }
+        }
+        ExprKind::VariantInit { enum_name, args, .. } => {
+            out.insert(enum_name.clone());
+            for a in args { collect_expr_refs(a, out); }
+        }
+        ExprKind::Field { target, .. } => collect_expr_refs(target, out),
+        ExprKind::Try(inner) => collect_expr_refs(inner, out),
+        ExprKind::Match { scrutinee, arms } => {
+            collect_expr_refs(scrutinee, out);
+            for a in arms { collect_expr_refs(&a.body, out); }
+        }
         ExprKind::If { cond, then_br, else_br } => {
             collect_expr_refs(cond, out);
             collect_block_refs(then_br, out);
             if let Some(el) = else_br { collect_block_refs(el, out); }
         }
         ExprKind::Block(b) => collect_block_refs(b, out),
-        ExprKind::Range(a, b) => {
+        ExprKind::Range(a, b) | ExprKind::RangeInclusive(a, b) => {
             collect_expr_refs(a, out);
             collect_expr_refs(b, out);
         }

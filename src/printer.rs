@@ -468,6 +468,47 @@ fn format_item(item: &Item, out: &mut String) {
             format_expr(&p.goal, out, 0);
             out.push_str(" }");
         }
+        Item::Struct(st) => {
+            if st.is_pub { out.push_str("pub "); }
+            out.push_str("struct ");
+            out.push_str(&st.name);
+            out.push_str(" { ");
+            for (i, f) in st.fields.iter().enumerate() {
+                if i > 0 { out.push_str(", "); }
+                out.push_str(&f.name);
+                out.push_str(": ");
+                format_type(&f.ty, out);
+            }
+            out.push_str(" }");
+        }
+        Item::Enum(en) => {
+            if en.is_pub { out.push_str("pub "); }
+            out.push_str("enum ");
+            out.push_str(&en.name);
+            out.push_str(" { ");
+            for (i, v) in en.variants.iter().enumerate() {
+                if i > 0 { out.push_str(", "); }
+                out.push_str(&v.name);
+                if !v.payload.is_empty() {
+                    out.push('(');
+                    for (j, ty) in v.payload.iter().enumerate() {
+                        if j > 0 { out.push_str(", "); }
+                        format_type(ty, out);
+                    }
+                    out.push(')');
+                }
+            }
+            out.push_str(" }");
+        }
+        Item::Import(imp) => {
+            out.push_str("import \"");
+            out.push_str(&escape_str(&imp.path));
+            out.push('"');
+            if let Some(a) = &imp.alias {
+                out.push_str(" as ");
+                out.push_str(a);
+            }
+        }
         Item::TypeAlias(t) => {
             out.push_str("type ");
             out.push_str(&t.name);
@@ -600,6 +641,33 @@ fn format_type(t: &TypeExpr, out: &mut String) {
             out.push_str("list<");
             format_type(inner, out);
             out.push('>');
+        }
+        TypeKind::Map(k, v) => {
+            out.push_str("map<");
+            format_type(k, out);
+            out.push_str(", ");
+            format_type(v, out);
+            out.push('>');
+        }
+        TypeKind::Option(inner) => {
+            out.push_str("Option<");
+            format_type(inner, out);
+            out.push('>');
+        }
+        TypeKind::Result(ok, err) => {
+            out.push_str("Result<");
+            format_type(ok, out);
+            out.push_str(", ");
+            format_type(err, out);
+            out.push('>');
+        }
+        TypeKind::Tuple(ts) => {
+            out.push('(');
+            for (i, ty) in ts.iter().enumerate() {
+                if i > 0 { out.push_str(", "); }
+                format_type(ty, out);
+            }
+            out.push(')');
         }
         TypeKind::Named(n) => out.push_str(n),
     }
@@ -774,6 +842,74 @@ fn format_expr(e: &Expr, out: &mut String, indent: usize) {
             }
             out.push(']');
         }
+        ExprKind::Tuple(es) => {
+            out.push('(');
+            for (i, x) in es.iter().enumerate() {
+                if i > 0 { out.push_str(", "); }
+                format_expr(x, out, 0);
+            }
+            if es.len() == 1 { out.push(','); }
+            out.push(')');
+        }
+        ExprKind::Map(entries) => {
+            if entries.is_empty() {
+                out.push_str("map{}");
+            } else {
+                out.push('{');
+                for (i, (k, v)) in entries.iter().enumerate() {
+                    if i > 0 { out.push_str(", "); }
+                    format_expr(k, out, 0);
+                    out.push_str(": ");
+                    format_expr(v, out, 0);
+                }
+                out.push('}');
+            }
+        }
+        ExprKind::StructInit { name, fields } => {
+            out.push_str(name);
+            out.push_str(" { ");
+            for (i, (k, v)) in fields.iter().enumerate() {
+                if i > 0 { out.push_str(", "); }
+                out.push_str(k);
+                out.push_str(": ");
+                format_expr(v, out, 0);
+            }
+            out.push_str(" }");
+        }
+        ExprKind::VariantInit { enum_name, variant, args } => {
+            out.push_str(enum_name);
+            out.push_str("::");
+            out.push_str(variant);
+            if !args.is_empty() {
+                out.push('(');
+                for (i, a) in args.iter().enumerate() {
+                    if i > 0 { out.push_str(", "); }
+                    format_expr(a, out, 0);
+                }
+                out.push(')');
+            }
+        }
+        ExprKind::Field { target, name } => {
+            format_expr(target, out, 0);
+            out.push('.');
+            out.push_str(name);
+        }
+        ExprKind::Try(inner) => {
+            format_expr(inner, out, 0);
+            out.push('?');
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            out.push_str("match ");
+            format_expr(scrutinee, out, 0);
+            out.push_str(" { ");
+            for (i, arm) in arms.iter().enumerate() {
+                if i > 0 { out.push_str(", "); }
+                format_pattern(&arm.pat, out);
+                out.push_str(" => ");
+                format_expr(&arm.body, out, indent + 2);
+            }
+            out.push_str(" }");
+        }
         ExprKind::NamedCall { name, args } => {
             out.push_str(name);
             out.push('(');
@@ -843,6 +979,54 @@ fn format_expr(e: &Expr, out: &mut String, indent: usize) {
             format_expr(a, out, 0);
             out.push_str("..=");
             format_expr(b, out, 0);
+        }
+    }
+}
+
+fn format_pattern(p: &Pattern, out: &mut String) {
+    match p {
+        Pattern::Wildcard => out.push('_'),
+        Pattern::Bind(n) => out.push_str(n),
+        Pattern::Int(v) => out.push_str(&v.to_string()),
+        Pattern::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Pattern::Str(s) => {
+            out.push('"');
+            out.push_str(&escape_str(s));
+            out.push('"');
+        }
+        Pattern::Tuple(ps) => {
+            out.push('(');
+            for (i, q) in ps.iter().enumerate() {
+                if i > 0 { out.push_str(", "); }
+                format_pattern(q, out);
+            }
+            out.push(')');
+        }
+        Pattern::Variant { enum_name, variant, args } => {
+            if let Some(en) = enum_name {
+                out.push_str(en);
+                out.push_str("::");
+            }
+            out.push_str(variant);
+            if !args.is_empty() {
+                out.push('(');
+                for (i, a) in args.iter().enumerate() {
+                    if i > 0 { out.push_str(", "); }
+                    format_pattern(a, out);
+                }
+                out.push(')');
+            }
+        }
+        Pattern::Struct { name, fields } => {
+            out.push_str(name);
+            out.push_str(" { ");
+            for (i, (k, fp)) in fields.iter().enumerate() {
+                if i > 0 { out.push_str(", "); }
+                out.push_str(k);
+                out.push_str(": ");
+                format_pattern(fp, out);
+            }
+            out.push_str(" }");
         }
     }
 }
