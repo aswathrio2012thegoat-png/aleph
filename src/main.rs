@@ -15,6 +15,7 @@ mod printer;
 mod prover;
 mod prover_ext;
 mod prune;
+mod repl_lsp;
 mod span;
 mod stdlib;
 mod sym;
@@ -80,6 +81,8 @@ fn main() {
             Ok(())
         }
         "mcp" => cmd_mcp(&args[2..]),
+        "repl" => repl_lsp::run_repl(),
+        "lsp" => repl_lsp::run_lsp_stdio(),
         "check" => require_file(&args, 2).and_then(|f| cmd_check(&f, false, allow_unproved, json_mode)),
         "prove" => require_file(&args, 2).and_then(|f| cmd_check(&f, true, allow_unproved, json_mode)),
         "emit" => cmd_emit(&args[2..]),
@@ -132,6 +135,8 @@ fn print_usage() {
         "Aleph v0.7.0 — AI-Native Computational Language & Universal AI-Agent Plugin
 Usage:
   aleph mcp     [--tools-json]           Start MCP stdio JSON-RPC 2.0 server (19 tools)
+  aleph repl                             Interactive REPL (decls, let bindings, :check, :infer)
+  aleph lsp                              Start stdio LSP server (diagnostics, hover, symbols)
   aleph check   <file.al> [--json] [--allow-unproved]  Parallel type/unit/proof verification
   aleph prove   <file.al> [--json] [--allow-unproved]  Detailed formal proof obligations
   aleph emit    <c|rust|wasm|wat|python|ts> <file.al> [-o out]  Multi-target codegen

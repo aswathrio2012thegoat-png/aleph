@@ -8,11 +8,11 @@
 use crate::ast::*;
 use crate::json::{parse_json, Json};
 use crate::math::applied::sha256_hex;
+use crate::printer::format_expr_str;
 use crate::prover::{prove_expr, Env, Interval, ProofRecord, ProofStatus};
 use crate::span::Span;
 use crate::sym::as_num;
-use crate::types::{subst_expr, verify_program, VerificationReport};
-use std::collections::HashSet;
+use crate::types::{negate_cond, subst_expr, verify_program, VerificationReport};
 
 #[derive(Debug, Clone)]
 pub struct InferredContract {
@@ -21,6 +21,38 @@ pub struct InferredContract {
     pub formula: String,
     pub method: &'static str,
     pub span: Span,
+}
+
+fn prove_tail_rel(tail: &Expr, op: BinOp, rhs: &Expr, env: &Env, span: Span, depth: u8) -> Option<&'static str> {
+    if depth > 0 {
+        if let ExprKind::If { cond, then_br, else_br: Some(el) } = &tail.kind {
+            if then_br.stmts.is_empty() && el.stmts.is_empty() {
+                if let (Some(tt), Some(et)) = (then_br.tail.as_deref(), el.tail.as_deref()) {
+                    let mut env_t = env.clone();
+                    env_t.assume(cond);
+                    let _m_t = prove_tail_rel(tt, op, rhs, &env_t, span, depth - 1)?;
+                    let mut env_e = env.clone();
+                    env_e.assume(&negate_cond(cond));
+                    let _m_e = prove_tail_rel(et, op, rhs, &env_e, span, depth - 1)?;
+                    return Some("BranchSplit");
+                }
+            }
+        }
+    }
+    let g = Expr::new(
+        ExprKind::Binary {
+            op,
+            lhs: Box::new(tail.clone()),
+            rhs: Box::new(rhs.clone()),
+        },
+        span,
+    );
+    let rec = prove_expr(&g, env, "infer post");
+    if rec.status == ProofStatus::Proved {
+        Some(rec.method)
+    } else {
+        None
+    }
 }
 
 /// Automatically infer and soundly verify missing postconditions & loop invariants.
@@ -47,38 +79,72 @@ pub fn infer_contracts(prog: &Program) -> Vec<InferredContract> {
                 env.assume(pre);
             }
 
-            // Infer missing postcondition on pure tail functions
+            // Infer missing postconditions on pure tail functions (supports branch-split `if`/`else`)
             if f.posts.is_empty() && !has_early_return(&f.body) {
                 if let Some(tail) = &f.body.tail {
-                    for (op, rhs_val, label) in [
-                        (BinOp::Gt, 0i64, "result > 0"),
-                        (BinOp::Ge, 0i64, "result >= 0"),
-                        (BinOp::Le, 0i64, "result <= 0"),
+                    let zero = Expr::new(ExprKind::Int(0, None), f.span);
+                    // 1. Tightest sign bound relative to 0
+                    for (op, label) in [
+                        (BinOp::Gt, "result > 0"),
+                        (BinOp::Lt, "result < 0"),
+                        (BinOp::Ge, "result >= 0"),
+                        (BinOp::Le, "result <= 0"),
                     ] {
-                        let g = Expr::new(
-                            ExprKind::Binary {
-                                op,
-                                lhs: tail.clone(),
-                                rhs: Box::new(Expr::new(ExprKind::Int(rhs_val, None), f.span)),
-                            },
-                            f.span,
-                        );
-                        let rec = prove_expr(&g, &env, "infer post");
-                        if rec.status == ProofStatus::Proved {
+                        if let Some(method) = prove_tail_rel(tail, op, &zero, &env, f.span, 6) {
                             found.push(InferredContract {
                                 target: f.name.clone(),
                                 kind: "post",
                                 formula: label.into(),
-                                method: rec.method,
+                                method,
                                 span: f.span,
                             });
                             break;
                         }
                     }
+
+                    // 2. Relational / affine bounds relative to numeric parameters (e.g. `result >= lo`, `result <= hi`, `result > x`, `result == x`)
+                    for p in &f.params {
+                        if !matches!(p.ty.kind, TypeKind::Int | TypeKind::Float) {
+                            continue;
+                        }
+                        let pv = Expr::new(ExprKind::Var(p.name.clone()), f.span);
+                        if let Some(method) = prove_tail_rel(tail, BinOp::Eq, &pv, &env, f.span, 6) {
+                            found.push(InferredContract {
+                                target: f.name.clone(),
+                                kind: "post",
+                                formula: format!("result == {}", p.name),
+                                method,
+                                span: f.span,
+                            });
+                            continue;
+                        }
+                        for (strict_op, weak_op, strict_sym, weak_sym) in [
+                            (BinOp::Gt, BinOp::Ge, ">", ">="),
+                            (BinOp::Lt, BinOp::Le, "<", "<="),
+                        ] {
+                            if let Some(method) = prove_tail_rel(tail, strict_op, &pv, &env, f.span, 6) {
+                                found.push(InferredContract {
+                                    target: f.name.clone(),
+                                    kind: "post",
+                                    formula: format!("result {} {}", strict_sym, p.name),
+                                    method,
+                                    span: f.span,
+                                });
+                            } else if let Some(method) = prove_tail_rel(tail, weak_op, &pv, &env, f.span, 6) {
+                                found.push(InferredContract {
+                                    target: f.name.clone(),
+                                    kind: "post",
+                                    formula: format!("result {} {}", weak_sym, p.name),
+                                    method,
+                                    span: f.span,
+                                });
+                            }
+                        }
+                    }
                 }
             }
 
-            // Infer missing loop invariants for `for i in lo..hi` loops
+            // Infer missing loop invariants for `for` and `while` loops
             infer_block_invs(&f.name, &f.body, &mut env, &mut found);
         }
     }
@@ -99,7 +165,7 @@ fn has_early_return(b: &Block) -> bool {
 }
 
 fn infer_block_invs(fn_name: &str, b: &Block, env: &mut Env, out: &mut Vec<InferredContract>) {
-    let mut init_nonneg: HashSet<String> = HashSet::new();
+    let mut tracked_vars: Vec<(String, Expr, bool, bool)> = Vec::new(); // (name, init_expr, is_nonneg, is_int)
     for s in &b.stmts {
         match s {
             Stmt::Let(l) => {
@@ -111,8 +177,11 @@ fn infer_block_invs(fn_name: &str, b: &Block, env: &mut Env, out: &mut Vec<Infer
                     },
                     l.span,
                 );
-                if prove_expr(&ge0, env, "init>=0").status == ProofStatus::Proved {
-                    init_nonneg.insert(l.name.clone());
+                let is_nonneg = prove_expr(&ge0, env, "init>=0").status == ProofStatus::Proved;
+                let is_int = matches!(l.ty.as_ref().map(|t| &t.kind), Some(TypeKind::Int))
+                    || matches!(l.init.kind, ExprKind::Int(_, _));
+                if l.mutable {
+                    tracked_vars.push((l.name.clone(), l.init.clone(), is_nonneg, is_int));
                 }
                 let eq = Expr::new(
                     ExprKind::Binary {
@@ -125,41 +194,77 @@ fn infer_block_invs(fn_name: &str, b: &Block, env: &mut Env, out: &mut Vec<Infer
                 if !l.mutable {
                     env.assume(&eq);
                 } else if let Some(v) = as_num(&l.init) {
-                    env.bind_interval(&l.name, Interval::point(v), true);
+                    env.bind_interval(&l.name, Interval::point(v), is_int);
                 }
             }
             Stmt::For { var, start, end, inclusive, inv: None, body, span } => {
-                // Index range invariant: `var >= start && var < end` (or `<= end`)
+                let cmp_op = if *inclusive { BinOp::Le } else { BinOp::Lt };
+                let cmp_sym = if *inclusive { "<=" } else { "<" };
+                let mut lenv = env.clone();
                 if let (Some(a), Some(z)) = (as_num(start), as_num(end)) {
                     let ok = if *inclusive { a <= z } else { a < z };
                     if ok {
-                        let cmp = if *inclusive { "<=" } else { "<" };
                         out.push(InferredContract {
                             target: format!("{}::for({})", fn_name, var),
                             kind: "loop_inv",
-                            formula: format!("{} >= {} && {} {} {}", var, a as i64, var, cmp, z as i64),
+                            formula: format!("{} >= {} && {} {} {}", var, a as i64, var, cmp_sym, z as i64),
                             method: "LoopBoundInference",
                             span: *span,
                         });
+                        let hi = if *inclusive { z } else { z - 1.0 };
+                        if a <= hi {
+                            lenv.bind_interval(var, Interval::new(a, hi), true);
+                        }
                     }
-                }
-                // Check monotonic non-negative accumulator: `acc = acc + rhs` with `rhs >= 0`
-                let mut lenv = env.clone();
-                if let (Some(a), Some(z)) = (as_num(start), as_num(end)) {
-                    let hi = if *inclusive { z } else { z - 1.0 };
-                    if a <= hi {
-                        lenv.bind_interval(var, Interval::new(a, hi), true);
-                    }
-                }
-                for acc in &init_nonneg {
-                    if is_monotone_nonneg_update(body, acc, &lenv) {
+                } else {
+                    let nonempty = Expr::new(
+                        ExprKind::Binary { op: cmp_op, lhs: Box::new(start.clone()), rhs: Box::new(end.clone()) },
+                        *span,
+                    );
+                    if prove_expr(&nonempty, env, "for range").status == ProofStatus::Proved {
+                        let s_str = format_expr_str(start);
+                        let e_str = format_expr_str(end);
                         out.push(InferredContract {
                             target: format!("{}::for({})", fn_name, var),
                             kind: "loop_inv",
-                            formula: format!("{} >= 0", acc),
-                            method: "InductiveAccumulator",
+                            formula: format!("{} >= {} && {} {} {}", var, s_str, var, cmp_sym, e_str),
+                            method: "SymbolicLoopBound",
                             span: *span,
                         });
+                        lenv.is_int.insert(var.clone());
+                        lenv.assume(&Expr::new(
+                            ExprKind::Binary {
+                                op: BinOp::Ge,
+                                lhs: Box::new(Expr::new(ExprKind::Var(var.clone()), *span)),
+                                rhs: Box::new(start.clone()),
+                            },
+                            *span,
+                        ));
+                        lenv.assume(&Expr::new(
+                            ExprKind::Binary {
+                                op: cmp_op,
+                                lhs: Box::new(Expr::new(ExprKind::Var(var.clone()), *span)),
+                                rhs: Box::new(end.clone()),
+                            },
+                            *span,
+                        ));
+                    }
+                }
+                emit_monotone_invs(&format!("{}::for({})", fn_name, var), body, &tracked_vars, &lenv, *span, out);
+                // Havoc mutated vars after the loop so later loops stay sound.
+                for (name, _, _, _) in &mut tracked_vars {
+                    if block_mutates(body, name) {
+                        env.intervals.remove(name);
+                    }
+                }
+            }
+            Stmt::While { cond, inv: None, body, span } => {
+                let mut lenv = env.clone();
+                lenv.assume(cond);
+                emit_monotone_invs(&format!("{}::while", fn_name), body, &tracked_vars, &lenv, *span, out);
+                for (name, _, _, _) in &mut tracked_vars {
+                    if block_mutates(body, name) {
+                        env.intervals.remove(name);
                     }
                 }
             }
@@ -168,36 +273,162 @@ fn infer_block_invs(fn_name: &str, b: &Block, env: &mut Env, out: &mut Vec<Infer
     }
 }
 
-fn is_monotone_nonneg_update(body: &Block, var: &str, env: &Env) -> bool {
-    let mut saw_update = false;
-    for s in &body.stmts {
-        if let Stmt::Assign { name, index: None, field: None, value, span } = s {
-            if name != var { continue; }
-            if let ExprKind::Binary { op: BinOp::Add, lhs, rhs } = &value.kind {
-                let inc = match (&lhs.kind, &rhs.kind) {
-                    (ExprKind::Var(lv), _) if lv == var => rhs.as_ref(),
-                    (_, ExprKind::Var(rv)) if rv == var => lhs.as_ref(),
-                    _ => return false,
-                };
-                let ge0 = Expr::new(
-                    ExprKind::Binary {
-                        op: BinOp::Ge,
-                        lhs: Box::new(inc.clone()),
-                        rhs: Box::new(Expr::new(ExprKind::Int(0, None), *span)),
-                    },
-                    *span,
-                );
-                if prove_expr(&ge0, env, "inc>=0").status == ProofStatus::Proved {
-                    saw_update = true;
+fn emit_monotone_invs(
+    target: &str,
+    body: &Block,
+    tracked_vars: &[(String, Expr, bool, bool)],
+    lenv: &Env,
+    span: Span,
+    out: &mut Vec<InferredContract>,
+) {
+    for (acc, init_expr, is_nonneg, is_int) in tracked_vars {
+        match classify_monotone_update(body, acc, lenv) {
+            Some(MonotoneDir::Inc) => {
+                let init_s = format_expr_str(init_expr);
+                if *is_nonneg && init_s == "0" {
+                    out.push(InferredContract {
+                        target: target.into(),
+                        kind: "loop_inv",
+                        formula: format!("{} >= 0", acc),
+                        method: "InductiveAccumulator",
+                        span,
+                    });
                 } else {
-                    return false;
+                    out.push(InferredContract {
+                        target: target.into(),
+                        kind: "loop_inv",
+                        formula: format!("{} >= {}", acc, init_s),
+                        method: "InductiveMonotoneInc",
+                        span,
+                    });
                 }
-            } else {
-                return false;
             }
+            Some(MonotoneDir::Dec(unit_step)) => {
+                let init_s = format_expr_str(init_expr);
+                out.push(InferredContract {
+                    target: target.into(),
+                    kind: "loop_inv",
+                    formula: format!("{} <= {}", acc, init_s),
+                    method: "InductiveMonotoneDec",
+                    span,
+                });
+                if *is_nonneg && *is_int && unit_step {
+                    let stays_nonneg = Expr::new(
+                        ExprKind::Binary {
+                            op: BinOp::Ge,
+                            lhs: Box::new(Expr::new(
+                                ExprKind::Binary {
+                                    op: BinOp::Sub,
+                                    lhs: Box::new(Expr::new(ExprKind::Var(acc.clone()), span)),
+                                    rhs: Box::new(Expr::new(ExprKind::Int(1, None), span)),
+                                },
+                                span,
+                            )),
+                            rhs: Box::new(Expr::new(ExprKind::Int(0, None), span)),
+                        },
+                        span,
+                    );
+                    if prove_expr(&stays_nonneg, lenv, "dec>=0").status == ProofStatus::Proved {
+                        out.push(InferredContract {
+                            target: target.into(),
+                            kind: "loop_inv",
+                            formula: format!("{} >= 0", acc),
+                            method: "InductiveCountdown",
+                            span,
+                        });
+                    }
+                }
+            }
+            None => {}
         }
     }
-    saw_update
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MonotoneDir {
+    Inc,
+    Dec(bool), // true if every decrement is by exact integer 1
+}
+
+fn block_mutates(body: &Block, var: &str) -> bool {
+    body.stmts.iter().any(|s| match s {
+        Stmt::Assign { name, .. } => name == var,
+        Stmt::For { body, .. } | Stmt::While { body, .. } => block_mutates(body, var),
+        Stmt::Expr { expr, .. } => match &expr.kind {
+            ExprKind::If { then_br, else_br, .. } => block_mutates(then_br, var) || else_br.as_ref().map(|e| block_mutates(e, var)).unwrap_or(false),
+            ExprKind::Block(inner) => block_mutates(inner, var),
+            _ => false,
+        },
+        _ => false,
+    })
+}
+
+fn classify_monotone_update(body: &Block, var: &str, env: &Env) -> Option<MonotoneDir> {
+    let mut dir: Option<MonotoneDir> = None;
+    fn walk(b: &Block, var: &str, env: &Env, dir: &mut Option<MonotoneDir>) -> bool {
+        for s in &b.stmts {
+            match s {
+                Stmt::Assign { name, index, field, value, span } if name == var => {
+                    if index.is_some() || field.is_some() {
+                        return false;
+                    }
+                    let (step_dir, delta) = match &value.kind {
+                        ExprKind::Binary { op: BinOp::Add, lhs, rhs } => {
+                            let inc = match (&lhs.kind, &rhs.kind) {
+                                (ExprKind::Var(lv), _) if lv == var => rhs.as_ref(),
+                                (_, ExprKind::Var(rv)) if rv == var => lhs.as_ref(),
+                                _ => return false,
+                            };
+                            (MonotoneDir::Inc, inc)
+                        }
+                        ExprKind::Binary { op: BinOp::Sub, lhs, rhs } => {
+                            if !matches!(&lhs.kind, ExprKind::Var(lv) if lv == var) {
+                                return false;
+                            }
+                            let is_one = matches!(rhs.kind, ExprKind::Int(1, None));
+                            (MonotoneDir::Dec(is_one), rhs.as_ref())
+                        }
+                        _ => return false,
+                    };
+                    let ge0 = Expr::new(
+                        ExprKind::Binary {
+                            op: BinOp::Ge,
+                            lhs: Box::new(delta.clone()),
+                            rhs: Box::new(Expr::new(ExprKind::Int(0, None), *span)),
+                        },
+                        *span,
+                    );
+                    if prove_expr(&ge0, env, "delta>=0").status != ProofStatus::Proved {
+                        return false;
+                    }
+                    *dir = match (*dir, step_dir) {
+                        (None, d) => Some(d),
+                        (Some(MonotoneDir::Inc), MonotoneDir::Inc) => Some(MonotoneDir::Inc),
+                        (Some(MonotoneDir::Dec(a)), MonotoneDir::Dec(b)) => Some(MonotoneDir::Dec(a && b)),
+                        _ => return false,
+                    };
+                }
+                Stmt::For { body, .. } | Stmt::While { body, .. } => {
+                    if !walk(body, var, env, dir) { return false; }
+                }
+                Stmt::Expr { expr, .. } => match &expr.kind {
+                    ExprKind::If { then_br, else_br, .. } => {
+                        if !walk(then_br, var, env, dir) { return false; }
+                        if let Some(el) = else_br {
+                            if !walk(el, var, env, dir) { return false; }
+                        }
+                    }
+                    ExprKind::Block(inner) => {
+                        if !walk(inner, var, env, dir) { return false; }
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        true
+    }
+    if walk(body, var, env, &mut dir) { dir } else { None }
 }
 
 /// Decidable bounded integer quantifier check (`forall` / `exists` over `[lo, hi]`).

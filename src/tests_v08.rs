@@ -548,3 +548,132 @@ fn serde_path(p: &std::path::Path) -> String {
     format!("\"{}\"", s)
 }
 
+#[test]
+fn v08_phase4_richer_prover_inference() {
+    use crate::prover_ext;
+
+    let src = r#"
+fn id_val(x: int) -> int {
+  x
+}
+
+fn inc_one(x: int) -> int {
+  x + 1
+}
+
+fn clamp_i(x: int, lo: int, hi: int) -> int pre lo <= hi {
+  if x < lo { lo } else { if x > hi { hi } else { x } }
+}
+
+fn neg_sq(x: float[1..5]) -> float {
+  -(x * x)
+}
+
+fn sym_and_monotone(n: int[1..20], base: int) -> int {
+  let mut acc = base
+  for i in 0..n {
+    acc = acc + 2
+  }
+  let mut rem = n
+  while rem > 0 {
+    rem = rem - 1
+  }
+  return acc + rem
+}
+"#;
+    let prog = parse(src).unwrap();
+    let inferred = prover_ext::infer_contracts(&prog);
+    let has = |target: &str, formula: &str| {
+        inferred.iter().any(|c| c.target == target && c.formula == formula)
+    };
+    assert!(has("id_val", "result == x"), "inferred={:?}", inferred);
+    assert!(has("inc_one", "result > x"), "inferred={:?}", inferred);
+    assert!(has("clamp_i", "result >= lo"), "inferred={:?}", inferred);
+    assert!(has("clamp_i", "result <= hi"), "inferred={:?}", inferred);
+    assert!(has("neg_sq", "result < 0"), "inferred={:?}", inferred);
+    assert!(has("sym_and_monotone::for(i)", "i >= 0 && i < n"), "inferred={:?}", inferred);
+    assert!(has("sym_and_monotone::for(i)", "acc >= base"), "inferred={:?}", inferred);
+    assert!(has("sym_and_monotone::while", "rem <= n"), "inferred={:?}", inferred);
+}
+
+#[test]
+fn v08_phase4_repl_and_lsp() {
+    use crate::json::{parse_json, Json};
+    use crate::repl_lsp;
+
+    // REPL multi-line function, persistent let, expression eval, :infer, :check
+    let outputs = repl_lsp::eval_repl_lines(&[
+        "fn double(x: int) -> int {",
+        "  return x * 2",
+        "}",
+        "let base = 11",
+        "double(base) + 20",
+        ":check",
+        ":clear",
+        "1 + 2",
+        ":quit",
+    ]);
+    assert!(outputs[0].starts_with("ok ("), "outputs={:?}", outputs);
+    assert_eq!(outputs[1], "42", "outputs={:?}", outputs);
+    assert!(outputs[2].contains("summary:"), "outputs={:?}", outputs);
+    assert_eq!(outputs[3], "session cleared", "outputs={:?}", outputs);
+    assert_eq!(outputs[4], "3", "outputs={:?}", outputs);
+
+    // LSP initialize -> didOpen (error) -> didChange (ok) -> hover -> documentSymbol -> shutdown -> exit
+    let mut state = repl_lsp::LspState::new();
+    let init = parse_json(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#).unwrap();
+    let init_r = repl_lsp::handle_lsp_message(&mut state, &init);
+    assert_eq!(init_r.len(), 1);
+    assert_eq!(init_r[0].get("result").unwrap().get("serverInfo").unwrap().get("name").unwrap().as_str(), Some("aleph-lsp"));
+
+    let bad_open = Json::obj(vec![
+        ("jsonrpc", Json::s("2.0")),
+        ("method", Json::s("textDocument/didOpen")),
+        (
+            "params",
+            Json::obj(vec![(
+                "textDocument",
+                Json::obj(vec![
+                    ("uri", Json::s("file:///t.al")),
+                    ("text", Json::s("struct P { x: int, y: int }\nfn main() { let p = P { x: 1 }; out p.x }\n")),
+                ]),
+            )]),
+        ),
+    ]);
+    let d1 = repl_lsp::handle_lsp_message(&mut state, &bad_open);
+    assert_eq!(d1.len(), 1);
+    let arr1 = d1[0].get("params").unwrap().get("diagnostics").unwrap().as_arr().unwrap();
+    assert!(!arr1.is_empty() && arr1[0].get("code").unwrap().as_str() == Some("E216"), "d1={:?}", d1);
+
+    let good_src = "struct P { x: int, y: int }\nfn add_p(p: P) -> int { return p.x + p.y }\n";
+    let good_chg = Json::obj(vec![
+        ("jsonrpc", Json::s("2.0")),
+        ("method", Json::s("textDocument/didChange")),
+        (
+            "params",
+            Json::obj(vec![
+                ("textDocument", Json::obj(vec![("uri", Json::s("file:///t.al"))])),
+                ("contentChanges", Json::Arr(vec![Json::obj(vec![("text", Json::s(good_src))])])),
+            ]),
+        ),
+    ]);
+    let d2 = repl_lsp::handle_lsp_message(&mut state, &good_chg);
+    assert!(d2[0].get("params").unwrap().get("diagnostics").unwrap().as_arr().unwrap().is_empty());
+
+    let hover = parse_json(r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///t.al"},"position":{"line":1,"character":4}}}"#).unwrap();
+    let hr = repl_lsp::handle_lsp_message(&mut state, &hover);
+    let md = hr[0].get("result").unwrap().get("contents").unwrap().get("value").unwrap().as_str().unwrap();
+    assert!(md.contains("fn add_p(p: P) -> int"), "hover md={}", md);
+
+    let syms = parse_json(r#"{"jsonrpc":"2.0","id":3,"method":"textDocument/documentSymbol","params":{"textDocument":{"uri":"file:///t.al"}}}"#).unwrap();
+    let sr = repl_lsp::handle_lsp_message(&mut state, &syms);
+    assert_eq!(sr[0].get("result").unwrap().as_arr().unwrap().len(), 2);
+
+    let sd = parse_json(r#"{"jsonrpc":"2.0","id":4,"method":"shutdown","params":null}"#).unwrap();
+    assert_eq!(repl_lsp::handle_lsp_message(&mut state, &sd).len(), 1);
+    let ex = parse_json(r#"{"jsonrpc":"2.0","method":"exit","params":null}"#).unwrap();
+    let _ = repl_lsp::handle_lsp_message(&mut state, &ex);
+    assert_eq!(state.exit_code, Some(0));
+}
+
+
