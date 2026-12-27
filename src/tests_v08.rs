@@ -383,3 +383,168 @@ fn main() {
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn v08_phase3_codegen_parity_rust_py_ts_c() {
+    use crate::codegen;
+    use std::process::Command;
+
+    let src_rs = r#"
+struct Vec2 { x: int, y: int }
+enum Kind { Zero, Val(int) }
+
+fn make_sum(dx: int) -> int {
+  let mut p: Vec2 = Vec2 { x: 10, y: 20 }
+  p.x = p.x + dx
+  let mut arr: list<int> = [1, 2, 3]
+  arr[1] = p.x
+  let t: (int, int) = (p.y, arr[1])
+  let m: map<str, int> = {"a": 5}
+  let _k: Kind = Kind::Val(7)
+  return t.0 + t.1 + len(arr) + len(m)
+}
+
+fn main() {
+  out make_sum(4)
+}
+"#;
+    let prog_rs = parse(src_rs).unwrap();
+    // C backend must fail cleanly on aggregates instead of emitting invalid void* code
+    let c_err = codegen::emit_c(&prog_rs).unwrap_err();
+    assert!(c_err.contains("struct") || c_err.contains("aggregate"), "unexpected C err: {}", c_err);
+
+    // Rust backend emits structs, enums, maps, tuples, lists, field/index mutation and runs via rustc
+    let rs = codegen::emit_rust(&prog_rs).unwrap();
+    assert!(rs.contains("struct Vec2") && rs.contains("enum Kind") && rs.contains("BTreeMap::from"));
+    let dir = std::env::temp_dir().join(format!("aleph_v08_p3_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let rs_path = dir.join("out.rs");
+    let rs_bin = dir.join("out_rs");
+    fs::write(&rs_path, &rs).unwrap();
+    let rc = Command::new("rustc").args(["-O", "--edition=2021"]).arg(&rs_path).arg("-o").arg(&rs_bin).status().unwrap();
+    assert!(rc.success(), "rustc failed on:\n{}", rs);
+    let ro = Command::new(&rs_bin).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&ro.stdout).trim(), "38");
+
+    // Python backend emits @dataclass, lists, tuples, maps, field/index mutation and runs via python3
+    let src_py = r#"
+struct Vec2 { x: int, y: int }
+
+fn calc(dx: int) -> int {
+  let p = Vec2 { x: 10, y: 20 }
+  p.x = p.x + dx
+  let arr = [1, 2, 3]
+  arr[1] = p.x
+  let m = {"k": 5}
+  let t = (p.y, arr[1])
+  return t.0 + t.1 + len(arr) + m["k"]
+}
+
+fn main() {
+  out calc(4)
+}
+"#;
+    let prog_py = parse(src_py).unwrap();
+    let py = codegen::emit_python(&prog_py).unwrap();
+    assert!(py.contains("@dataclass") && py.contains("class Vec2:"));
+    let py_path = dir.join("out.py");
+    fs::write(&py_path, &py).unwrap();
+    let po = Command::new("python3").arg(&py_path).output().unwrap();
+    assert!(po.status.success(), "python3 failed:\n{}\n{}", py, String::from_utf8_lossy(&po.stderr));
+    assert_eq!(String::from_utf8_lossy(&po.stdout).trim(), "42");
+
+    // TypeScript backend emits interface, discriminated union, field/index mutation, Record & len
+    let ts = codegen::emit_typescript(&prog_rs).unwrap();
+    assert!(
+        ts.contains("export interface Vec2")
+            && ts.contains("export type Kind = { tag: \"Zero\" } | { tag: \"Val\"; args: [number] }")
+            && ts.contains("p.x =")
+            && ts.contains("arr[1] =")
+            && ts.contains(".length"),
+        "unexpected TS output:\n{}",
+        ts
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v08_phase3_wasm_linear_memory_strings_lists_and_trap() {
+    use crate::codegen;
+    use std::process::Command;
+
+    let src = r#"
+fn greeting() -> str {
+  return "aleph-wasm"
+}
+
+fn str_len_demo() -> int {
+  let s = "hello!"
+  return len(s)
+}
+
+fn list_ops(idx: int) -> int {
+  let mut xs = [10, 20, 30, 40]
+  xs[2] = 99
+  return xs[idx] + len(xs) * 100
+}
+
+fn list_f64(idx: int) -> float {
+  let xs = [5, 7]
+  return xs[idx] + 0.5
+}
+"#;
+    let prog = parse(src).unwrap();
+    let wasm = codegen::emit_wasm(&prog).unwrap();
+    let wat = codegen::emit_wat(&prog).unwrap();
+    assert!(wat.contains("(memory (export \"memory\") 1)") && wat.contains("(global $heap (mut i32))"));
+
+    let dir = std::env::temp_dir().join(format!("aleph_v08_wasm_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let wasm_path = dir.join("mod.wasm");
+    fs::write(&wasm_path, &wasm).unwrap();
+
+    let js = format!(
+        r#"
+const fs = require('fs');
+const bytes = fs.readFileSync({});
+WebAssembly.instantiate(bytes).then(({{ instance }}) => {{
+  const ex = instance.exports;
+  const mem = new Uint8Array(ex.memory.buffer);
+  const fat = ex.greeting();
+  const off = Number(fat >> 32n);
+  const len = Number(fat & 0xffffffffn);
+  const s = new TextDecoder().decode(mem.slice(off, off + len));
+  if (s !== 'aleph-wasm') throw new Error('bad str: ' + s);
+  if (ex.str_len_demo() !== 6n) throw new Error('bad str len');
+  if (ex.list_ops(2n) !== 499n) throw new Error('bad list_ops(2): ' + ex.list_ops(2n));
+  if (ex.list_ops(0n) !== 410n) throw new Error('bad list_ops(0)');
+  if (ex.list_f64(1n) !== 7.5) throw new Error('bad list_f64(1): ' + ex.list_f64(1n));
+  let trapped = false;
+  try {{ ex.list_ops(4n); }} catch (e) {{ trapped = true; }}
+  if (!trapped) throw new Error('expected OOB trap for idx=4');
+  let trappedNeg = false;
+  try {{ ex.list_ops(-1n); }} catch (e) {{ trappedNeg = true; }}
+  if (!trappedNeg) throw new Error('expected OOB trap for idx=-1');
+  console.log('WASM_OK');
+}}).catch(e => {{ console.error(e); process.exit(1); }});
+"#,
+        serde_path(&wasm_path)
+    );
+    let no = Command::new("node").args(["-e", &js]).output().unwrap();
+    assert!(
+        no.status.success() && String::from_utf8_lossy(&no.stdout).trim() == "WASM_OK",
+        "node wasm test failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&no.stdout),
+        String::from_utf8_lossy(&no.stderr)
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn serde_path(p: &std::path::Path) -> String {
+    let s = p.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{}\"", s)
+}
+

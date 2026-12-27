@@ -172,14 +172,28 @@ static int64_t aleph_pow_i64(int64_t base, int64_t exp) {
 "#
     );
 
-    let c_ty = |t: CType| match t {
-        CType::Int => "int64_t",
-        CType::Float => "double",
-        CType::Bool => "bool",
-        CType::Str => "const char*",
-        CType::Void => "void",
-        CType::Any => "void* /* unsupported aggregate */",
+    let c_ty = |t: CType, ctx: &str| -> Result<&'static str, String> {
+        match t {
+            CType::Int => Ok("int64_t"),
+            CType::Float => Ok("double"),
+            CType::Bool => Ok("bool"),
+            CType::Str => Ok("const char*"),
+            CType::Void => Ok("void"),
+            CType::Any => Err(format!("C backend does not yet support aggregate type in {}", ctx)),
+        }
     };
+
+    for it in &prog.items {
+        match it {
+            Item::Struct(st) => {
+                return Err(format!("C backend does not yet support struct '{}'", st.name));
+            }
+            Item::Enum(en) => {
+                return Err(format!("C backend does not yet support enum '{}'", en.name));
+            }
+            _ => {}
+        }
+    }
 
     // Forward declarations
     for it in &prog.items {
@@ -188,12 +202,21 @@ static int64_t aleph_pow_i64(int64_t base, int64_t exp) {
                 continue;
             }
             let rt = fn_ret_ctype(f);
-            let params: Vec<String> = f
-                .params
-                .iter()
-                .map(|p| format!("{} {}", c_ty(type_of_expr(&p.ty)), c_ident(&p.name)))
-                .collect();
-            let _ = writeln!(out, "{} {}({});", c_ty(rt), c_ident(&f.name), params.join(", "));
+            let mut params = Vec::with_capacity(f.params.len());
+            for p in &f.params {
+                params.push(format!(
+                    "{} {}",
+                    c_ty(type_of_expr(&p.ty), &format!("parameter '{}.{}'", f.name, p.name))?,
+                    c_ident(&p.name)
+                ));
+            }
+            let _ = writeln!(
+                out,
+                "{} {}({});",
+                c_ty(rt, &format!("return type of '{}'", f.name))?,
+                c_ident(&f.name),
+                params.join(", ")
+            );
         }
     }
     out.push('\n');
@@ -209,12 +232,21 @@ static int64_t aleph_pow_i64(int64_t base, int64_t exp) {
             if is_main {
                 out.push_str("int main(void) {\n");
             } else {
-                let params: Vec<String> = f
-                    .params
-                    .iter()
-                    .map(|p| format!("{} {}", c_ty(type_of_expr(&p.ty)), c_ident(&p.name)))
-                    .collect();
-                let _ = writeln!(out, "{} {}({}) {{", c_ty(rt), c_ident(&f.name), params.join(", "));
+                let mut params = Vec::with_capacity(f.params.len());
+                for p in &f.params {
+                    params.push(format!(
+                        "{} {}",
+                        c_ty(type_of_expr(&p.ty), &format!("parameter '{}.{}'", f.name, p.name))?,
+                        c_ident(&p.name)
+                    ));
+                }
+                let _ = writeln!(
+                    out,
+                    "{} {}({}) {{",
+                    c_ty(rt, &format!("return type of '{}'", f.name))?,
+                    c_ident(&f.name),
+                    params.join(", ")
+                );
             }
             c_emit_block(&f.body, rt, !is_main && rt != CType::Void, &mut vars, &fn_rets, 1, &mut out)?;
             if is_main {
@@ -308,23 +340,26 @@ fn c_emit_block(
     out: &mut String,
 ) -> Result<(), String> {
     let pad = "  ".repeat(indent);
-    let c_ty = |t: CType| match t {
-        CType::Int => "int64_t",
-        CType::Float => "double",
-        CType::Bool => "bool",
-        CType::Str => "const char*",
-        CType::Void => "void",
-        CType::Any => "void* /* unsupported aggregate */",
+    let c_ty = |t: CType, ctx: &str| -> Result<&'static str, String> {
+        match t {
+            CType::Int => Ok("int64_t"),
+            CType::Float => Ok("double"),
+            CType::Bool => Ok("bool"),
+            CType::Str => Ok("const char*"),
+            CType::Void => Ok("void"),
+            CType::Any => Err(format!("C backend does not yet support aggregate type in {}", ctx)),
+        }
     };
     for s in &b.stmts {
         match s {
             Stmt::Let(l) => {
                 let t = l.ty.as_ref().map(type_of_expr).unwrap_or_else(|| infer_expr_ctype(&l.init, vars, fn_rets));
+                let ty_s = c_ty(t, &format!("let '{}'", l.name))?;
                 let val = c_emit_expr(&l.init, vars, fn_rets)?;
                 vars.insert(l.name.clone(), t);
-                let _ = writeln!(out, "{}{} {} = {};", pad, c_ty(t), c_ident(&l.name), val);
+                let _ = writeln!(out, "{}{} {} = {};", pad, ty_s, c_ident(&l.name), val);
             }
-            Stmt::Assign { name, value, index: None, .. } => {
+            Stmt::Assign { name, value, index: None, field: None, .. } => {
                 let _ = writeln!(out, "{}{} = {};", pad, c_ident(name), c_emit_expr(value, vars, fn_rets)?);
             }
             Stmt::Assert { cond, .. } => {
@@ -429,31 +464,80 @@ fn aleph_gcd(mut a: i64, mut b: i64) -> i64 {
     };
 
     for it in &prog.items {
-        if let Item::Fn(f) = it {
-            let mut vars = HashMap::new();
-            for p in &f.params {
-                vars.insert(p.name.clone(), type_of_expr(&p.ty));
+        match it {
+            Item::Struct(st) => {
+                let vis = if st.is_pub { "pub " } else { "" };
+                let _ = writeln!(out, "#[derive(Debug, Clone, PartialEq)]\n{}struct {} {{", vis, rs_ident(&st.name));
+                for f in &st.fields {
+                    let _ = writeln!(out, "  pub {}: {},", rs_ident(&f.name), rs_type_expr(&f.ty));
+                }
+                out.push_str("}\n\n");
             }
-            let mut muts = HashSet::new();
-            collect_mutated(&f.body, &mut muts);
-            let is_main = f.name == "main";
-            let rt = if is_main { CType::Void } else { fn_ret_ctype(f) };
-            let params: Vec<String> = f
-                .params
-                .iter()
-                .map(|p| format!("{}{}: {}", if muts.contains(&p.name) { "mut " } else { "" }, rs_ident(&p.name), rs_ty(type_of_expr(&p.ty))))
-                .collect();
-            if is_main {
-                out.push_str("fn main() {\n");
-            } else {
-                let vis = if f.is_pub { "pub " } else { "" };
-                let _ = writeln!(out, "{}fn {}({}) -> {} {{", vis, rs_ident(&f.name), params.join(", "), rs_ty(rt));
+            Item::Enum(en) => {
+                let vis = if en.is_pub { "pub " } else { "" };
+                let _ = writeln!(out, "#[derive(Debug, Clone, PartialEq)]\n{}enum {} {{", vis, rs_ident(&en.name));
+                for v in &en.variants {
+                    if v.payload.is_empty() {
+                        let _ = writeln!(out, "  {},", rs_ident(&v.name));
+                    } else {
+                        let ps: Vec<String> = v.payload.iter().map(rs_type_expr).collect();
+                        let _ = writeln!(out, "  {}({}),", rs_ident(&v.name), ps.join(", "));
+                    }
+                }
+                out.push_str("}\n\n");
             }
-            rs_emit_block(&f.body, !is_main && rt != CType::Void, &mut vars, &fn_rets, 1, &mut out)?;
-            out.push_str("}\n\n");
+            Item::Fn(f) => {
+                let mut vars = HashMap::new();
+                for p in &f.params {
+                    vars.insert(p.name.clone(), type_of_expr(&p.ty));
+                }
+                let mut muts = HashSet::new();
+                collect_mutated(&f.body, &mut muts);
+                let is_main = f.name == "main";
+                let rt = if is_main { CType::Void } else { fn_ret_ctype(f) };
+                let params: Vec<String> = f
+                    .params
+                    .iter()
+                    .map(|p| {
+                        format!(
+                            "{}{}: {}",
+                            if muts.contains(&p.name) { "mut " } else { "" },
+                            rs_ident(&p.name),
+                            rs_type_expr(&p.ty)
+                        )
+                    })
+                    .collect();
+                if is_main {
+                    out.push_str("fn main() {\n");
+                } else {
+                    let vis = if f.is_pub { "pub " } else { "" };
+                    let ret_str = f.ret.as_ref().map(rs_type_expr).unwrap_or_else(|| rs_ty(rt).to_string());
+                    let _ = writeln!(out, "{}fn {}({}) -> {} {{", vis, rs_ident(&f.name), params.join(", "), ret_str);
+                }
+                rs_emit_block(&f.body, !is_main && rt != CType::Void, &mut vars, &fn_rets, 1, &mut out)?;
+                out.push_str("}\n\n");
+            }
+            _ => {}
         }
     }
     Ok(out)
+}
+
+fn rs_type_expr(t: &TypeExpr) -> String {
+    match &t.kind {
+        TypeKind::Int => "i64".into(),
+        TypeKind::Float => "f64".into(),
+        TypeKind::Bool => "bool".into(),
+        TypeKind::Str => "&'static str".into(),
+        TypeKind::UnitVoid => "()".into(),
+        TypeKind::List(inner) => format!("Vec<{}>", rs_type_expr(inner)),
+        TypeKind::Map(k, v) => format!("std::collections::BTreeMap<{}, {}>", rs_type_expr(k), rs_type_expr(v)),
+        TypeKind::Option(inner) => format!("Option<{}>", rs_type_expr(inner)),
+        TypeKind::Result(ok, err) => format!("Result<{}, {}>", rs_type_expr(ok), rs_type_expr(err)),
+        TypeKind::Tuple(ts) => format!("({})", ts.iter().map(rs_type_expr).collect::<Vec<_>>().join(", ")),
+        TypeKind::Named(n) => rs_ident(n),
+        TypeKind::Any => "()".into(),
+    }
 }
 
 fn collect_mutated(b: &Block, out: &mut HashSet<String>) {
@@ -489,6 +573,43 @@ fn rs_emit_expr(e: &Expr, vars: &HashMap<String, CType>, fn_rets: &HashMap<Strin
         ExprKind::Bool(b) => Ok(if *b { "true" } else { "false" }.into()),
         ExprKind::Str(s) => Ok(format!("\"{}\"", escape_dq(s))),
         ExprKind::Var(n) => Ok(rs_ident(n)),
+        ExprKind::List(es) => {
+            let xs: Result<Vec<String>, String> = es.iter().map(|x| rs_emit_expr(x, vars, fn_rets)).collect();
+            Ok(format!("vec![{}]", xs?.join(", ")))
+        }
+        ExprKind::Tuple(es) => {
+            let xs: Result<Vec<String>, String> = es.iter().map(|x| rs_emit_expr(x, vars, fn_rets)).collect();
+            Ok(format!("({})", xs?.join(", ")))
+        }
+        ExprKind::Map(entries) => {
+            let mut ps = Vec::with_capacity(entries.len());
+            for (k, v) in entries {
+                ps.push(format!("({}, {})", rs_emit_expr(k, vars, fn_rets)?, rs_emit_expr(v, vars, fn_rets)?));
+            }
+            Ok(format!("std::collections::BTreeMap::from([{}])", ps.join(", ")))
+        }
+        ExprKind::StructInit { name, fields } => {
+            let mut fs = Vec::with_capacity(fields.len());
+            for (k, v) in fields {
+                fs.push(format!("{}: {}", rs_ident(k), rs_emit_expr(v, vars, fn_rets)?));
+            }
+            Ok(format!("{} {{ {} }}", rs_ident(name), fs.join(", ")))
+        }
+        ExprKind::VariantInit { enum_name, variant, args } => {
+            if args.is_empty() {
+                Ok(format!("{}::{}", rs_ident(enum_name), rs_ident(variant)))
+            } else {
+                let xs: Result<Vec<String>, String> = args.iter().map(|x| rs_emit_expr(x, vars, fn_rets)).collect();
+                Ok(format!("{}::{}({})", rs_ident(enum_name), rs_ident(variant), xs?.join(", ")))
+            }
+        }
+        ExprKind::Field { target, name } => {
+            Ok(format!("{}.{}", rs_emit_expr(target, vars, fn_rets)?, rs_ident(name)))
+        }
+        ExprKind::Index { target, index } => {
+            Ok(format!("{}[({}) as usize]", rs_emit_expr(target, vars, fn_rets)?, rs_emit_expr(index, vars, fn_rets)?))
+        }
+        ExprKind::Try(inner) => Ok(format!("({})?", rs_emit_expr(inner, vars, fn_rets)?)),
         ExprKind::Unary { op, expr } => Ok(format!("({}{})", match op { UnOp::Neg => "-", UnOp::Not => "!" }, rs_emit_expr(expr, vars, fn_rets)?)),
         ExprKind::Binary { op, lhs, rhs } => {
             let lt = infer_expr_ctype(lhs, vars, fn_rets);
@@ -514,6 +635,7 @@ fn rs_emit_expr(e: &Expr, vars: &HashMap<String, CType>, fn_rets: &HashMap<Strin
             Ok(match name.as_str() {
                 "gcd" if al.len() == 2 => format!("aleph_gcd({}, {})", al[0], al[1]),
                 "abs" if al.len() == 1 => format!("({}).abs()", al[0]),
+                "len" if al.len() == 1 => format!("({}).len() as i64", al[0]),
                 "sqrt" if al.len() == 1 => format!("(({}) as f64).sqrt()", al[0]),
                 "sin" if al.len() == 1 => format!("(({}) as f64).sin()", al[0]),
                 "cos" if al.len() == 1 => format!("(({}) as f64).cos()", al[0]),
@@ -553,8 +675,14 @@ fn rs_emit_block(
                 vars.insert(l.name.clone(), t);
                 let _ = writeln!(out, "{}let {}{} = {};", pad, if l.mutable { "mut " } else { "" }, rs_ident(&l.name), val);
             }
-            Stmt::Assign { name, value, index: None, .. } => {
+            Stmt::Assign { name, value, index: None, field: None, .. } => {
                 let _ = writeln!(out, "{}{} = {};", pad, rs_ident(name), rs_emit_expr(value, vars, fn_rets)?);
+            }
+            Stmt::Assign { name, value, index: None, field: Some(f), .. } => {
+                let _ = writeln!(out, "{}{}.{} = {};", pad, rs_ident(name), rs_ident(f), rs_emit_expr(value, vars, fn_rets)?);
+            }
+            Stmt::Assign { name, value, index: Some(idx), field: None, .. } => {
+                let _ = writeln!(out, "{}{}[({}) as usize] = {};", pad, rs_ident(name), rs_emit_expr(idx, vars, fn_rets)?, rs_emit_expr(value, vars, fn_rets)?);
             }
             Stmt::Assert { cond, msg, .. } => {
                 if let Some(m) = msg {
@@ -627,20 +755,37 @@ def _aleph_idiv(a: int, b: int) -> int:
         CType::Any => "object",
     };
     let mut has_main = false;
+    let has_structs = prog.items.iter().any(|i| matches!(i, Item::Struct(_)));
+    if has_structs {
+        out.push_str("from dataclasses import dataclass\n");
+    }
     for it in &prog.items {
-        if let Item::Fn(f) = it {
-            if f.name == "main" { has_main = true; }
-            let mut vars = HashMap::new();
-            let params: Vec<String> = f.params.iter().map(|p| {
-                let t = type_of_expr(&p.ty);
-                vars.insert(p.name.clone(), t);
-                format!("{}: {}", p.name, py_ty(t))
-            }).collect();
-            let rt = if f.name == "main" { CType::Void } else { fn_ret_ctype(f) };
-            let _ = writeln!(out, "\ndef {}({}) -> {}:", f.name, params.join(", "), py_ty(rt));
-            let mut body_out = String::new();
-            py_emit_block(&f.body, f.name != "main" && rt != CType::Void, &mut vars, &fn_rets, 1, &mut body_out)?;
-            if body_out.is_empty() { out.push_str("    pass\n"); } else { out.push_str(&body_out); }
+        match it {
+            Item::Struct(st) => {
+                let _ = writeln!(out, "\n@dataclass\nclass {}:", st.name);
+                if st.fields.is_empty() {
+                    out.push_str("    pass\n");
+                } else {
+                    for f in &st.fields {
+                        let _ = writeln!(out, "    {}: {}", f.name, py_ty(type_of_expr(&f.ty)));
+                    }
+                }
+            }
+            Item::Fn(f) => {
+                if f.name == "main" { has_main = true; }
+                let mut vars = HashMap::new();
+                let params: Vec<String> = f.params.iter().map(|p| {
+                    let t = type_of_expr(&p.ty);
+                    vars.insert(p.name.clone(), t);
+                    format!("{}: {}", p.name, py_ty(t))
+                }).collect();
+                let rt = if f.name == "main" { CType::Void } else { fn_ret_ctype(f) };
+                let _ = writeln!(out, "\ndef {}({}) -> {}:", f.name, params.join(", "), py_ty(rt));
+                let mut body_out = String::new();
+                py_emit_block(&f.body, f.name != "main" && rt != CType::Void, &mut vars, &fn_rets, 1, &mut body_out)?;
+                if body_out.is_empty() { out.push_str("    pass\n"); } else { out.push_str(&body_out); }
+            }
+            _ => {}
         }
     }
     if has_main {
@@ -656,6 +801,40 @@ fn py_emit_expr(e: &Expr, vars: &HashMap<String, CType>, fn_rets: &HashMap<Strin
         ExprKind::Bool(b) => Ok(if *b { "True" } else { "False" }.into()),
         ExprKind::Str(s) => Ok(format!("\"{}\"", escape_dq(s))),
         ExprKind::Var(n) => Ok(n.clone()),
+        ExprKind::List(es) => {
+            let xs: Result<Vec<String>, String> = es.iter().map(|x| py_emit_expr(x, vars, fn_rets)).collect();
+            Ok(format!("[{}]", xs?.join(", ")))
+        }
+        ExprKind::Tuple(es) => {
+            let xs: Result<Vec<String>, String> = es.iter().map(|x| py_emit_expr(x, vars, fn_rets)).collect();
+            let xs = xs?;
+            Ok(if xs.len() == 1 { format!("({},)", xs[0]) } else { format!("({})", xs.join(", ")) })
+        }
+        ExprKind::Map(entries) => {
+            let mut ps = Vec::with_capacity(entries.len());
+            for (k, v) in entries {
+                ps.push(format!("{}: {}", py_emit_expr(k, vars, fn_rets)?, py_emit_expr(v, vars, fn_rets)?));
+            }
+            Ok(format!("{{{}}}", ps.join(", ")))
+        }
+        ExprKind::StructInit { name, fields } => {
+            let mut fs = Vec::with_capacity(fields.len());
+            for (k, v) in fields {
+                fs.push(format!("{}={}", k, py_emit_expr(v, vars, fn_rets)?));
+            }
+            Ok(format!("{}({})", name, fs.join(", ")))
+        }
+        ExprKind::Field { target, name } => {
+            let t = py_emit_expr(target, vars, fn_rets)?;
+            if let Ok(idx) = name.parse::<usize>() {
+                Ok(format!("{}[{}]", t, idx))
+            } else {
+                Ok(format!("{}.{}", t, name))
+            }
+        }
+        ExprKind::Index { target, index } => {
+            Ok(format!("{}[{}]", py_emit_expr(target, vars, fn_rets)?, py_emit_expr(index, vars, fn_rets)?))
+        }
         ExprKind::Unary { op, expr } => Ok(format!("({}{})", match op { UnOp::Neg => "-", UnOp::Not => "not " }, py_emit_expr(expr, vars, fn_rets)?)),
         ExprKind::Binary { op, lhs, rhs } => {
             let lt = infer_expr_ctype(lhs, vars, fn_rets);
@@ -712,8 +891,14 @@ fn py_emit_block(
                 vars.insert(l.name.clone(), t);
                 let _ = writeln!(out, "{}{} = {}", pad, l.name, py_emit_expr(&l.init, vars, fn_rets)?);
             }
-            Stmt::Assign { name, value, index: None, .. } => {
+            Stmt::Assign { name, value, index: None, field: None, .. } => {
                 let _ = writeln!(out, "{}{} = {}", pad, name, py_emit_expr(value, vars, fn_rets)?);
+            }
+            Stmt::Assign { name, value, index: None, field: Some(f), .. } => {
+                let _ = writeln!(out, "{}{}.{} = {}", pad, name, f, py_emit_expr(value, vars, fn_rets)?);
+            }
+            Stmt::Assign { name, value, index: Some(idx), field: None, .. } => {
+                let _ = writeln!(out, "{}{}[{}] = {}", pad, name, py_emit_expr(idx, vars, fn_rets)?, py_emit_expr(value, vars, fn_rets)?);
             }
             Stmt::Assert { cond, msg, .. } => {
                 if let Some(m) = msg {
@@ -802,25 +987,67 @@ pub fn emit_typescript(prog: &Program) -> Result<String, String> {
     };
     let mut has_main = false;
     for it in &prog.items {
-        if let Item::Fn(f) = it {
-            if f.name == "main" { has_main = true; }
-            let mut vars = HashMap::new();
-            let params: Vec<String> = f.params.iter().map(|p| {
-                let t = type_of_expr(&p.ty);
-                vars.insert(p.name.clone(), t);
-                format!("{}: {}", p.name, ts_ty(t))
-            }).collect();
-            let rt = if f.name == "main" { CType::Void } else { fn_ret_ctype(f) };
-            let exp = if f.is_pub { "export " } else { "" };
-            let _ = writeln!(out, "{}function {}({}): {} {{", exp, f.name, params.join(", "), ts_ty(rt));
-            ts_emit_block(&f.body, f.name != "main" && rt != CType::Void, &mut vars, &fn_rets, 1, &mut out)?;
-            out.push_str("}\n\n");
+        match it {
+            Item::Struct(st) => {
+                let _ = writeln!(out, "export interface {} {{", st.name);
+                for f in &st.fields {
+                    let _ = writeln!(out, "  {}: {};", f.name, ts_type_expr(&f.ty));
+                }
+                out.push_str("}\n\n");
+            }
+            Item::Enum(en) => {
+                let alts: Vec<String> = en
+                    .variants
+                    .iter()
+                    .map(|v| {
+                        if v.payload.is_empty() {
+                            format!("{{ tag: \"{}\" }}", v.name)
+                        } else {
+                            let ps: Vec<String> = v.payload.iter().map(ts_type_expr).collect();
+                            format!("{{ tag: \"{}\"; args: [{}] }}", v.name, ps.join(", "))
+                        }
+                    })
+                    .collect();
+                let _ = writeln!(out, "export type {} = {};\n", en.name, alts.join(" | "));
+            }
+            Item::Fn(f) => {
+                if f.name == "main" { has_main = true; }
+                let mut vars = HashMap::new();
+                let params: Vec<String> = f.params.iter().map(|p| {
+                    let t = type_of_expr(&p.ty);
+                    vars.insert(p.name.clone(), t);
+                    format!("{}: {}", p.name, ts_type_expr(&p.ty))
+                }).collect();
+                let rt = if f.name == "main" { CType::Void } else { fn_ret_ctype(f) };
+                let ret_str = f.ret.as_ref().map(ts_type_expr).unwrap_or_else(|| ts_ty(rt).to_string());
+                let exp = if f.is_pub { "export " } else { "" };
+                let _ = writeln!(out, "{}function {}({}): {} {{", exp, f.name, params.join(", "), ret_str);
+                ts_emit_block(&f.body, f.name != "main" && rt != CType::Void, &mut vars, &fn_rets, 1, &mut out)?;
+                out.push_str("}\n\n");
+            }
+            _ => {}
         }
     }
     if has_main {
         out.push_str("main();\n");
     }
     Ok(out)
+}
+
+fn ts_type_expr(t: &TypeExpr) -> String {
+    match &t.kind {
+        TypeKind::Int | TypeKind::Float => "number".into(),
+        TypeKind::Bool => "boolean".into(),
+        TypeKind::Str => "string".into(),
+        TypeKind::UnitVoid => "void".into(),
+        TypeKind::List(inner) => format!("Array<{}>", ts_type_expr(inner)),
+        TypeKind::Map(k, v) => format!("Record<{}, {}>", ts_type_expr(k), ts_type_expr(v)),
+        TypeKind::Option(inner) => format!("({} | null)", ts_type_expr(inner)),
+        TypeKind::Result(ok, err) => format!("({{ tag: \"Ok\"; value: {} }} | {{ tag: \"Err\"; error: {} }})", ts_type_expr(ok), ts_type_expr(err)),
+        TypeKind::Tuple(ts) => format!("[{}]", ts.iter().map(ts_type_expr).collect::<Vec<_>>().join(", ")),
+        TypeKind::Named(n) => n.clone(),
+        TypeKind::Any => "unknown".into(),
+    }
 }
 
 fn ts_emit_expr(e: &Expr, vars: &HashMap<String, CType>, fn_rets: &HashMap<String, CType>) -> Result<String, String> {
@@ -830,6 +1057,43 @@ fn ts_emit_expr(e: &Expr, vars: &HashMap<String, CType>, fn_rets: &HashMap<Strin
         ExprKind::Bool(b) => Ok(if *b { "true" } else { "false" }.into()),
         ExprKind::Str(s) => Ok(format!("\"{}\"", escape_dq(s))),
         ExprKind::Var(n) => Ok(n.clone()),
+        ExprKind::List(es) | ExprKind::Tuple(es) => {
+            let xs: Result<Vec<String>, String> = es.iter().map(|x| ts_emit_expr(x, vars, fn_rets)).collect();
+            Ok(format!("[{}]", xs?.join(", ")))
+        }
+        ExprKind::Map(entries) => {
+            let mut ps = Vec::with_capacity(entries.len());
+            for (k, v) in entries {
+                ps.push(format!("[{}]: {}", ts_emit_expr(k, vars, fn_rets)?, ts_emit_expr(v, vars, fn_rets)?));
+            }
+            Ok(format!("{{ {} }}", ps.join(", ")))
+        }
+        ExprKind::StructInit { fields, .. } => {
+            let mut fs = Vec::with_capacity(fields.len());
+            for (k, v) in fields {
+                fs.push(format!("{}: {}", k, ts_emit_expr(v, vars, fn_rets)?));
+            }
+            Ok(format!("{{ {} }}", fs.join(", ")))
+        }
+        ExprKind::VariantInit { variant, args, .. } => {
+            if args.is_empty() {
+                Ok(format!("{{ tag: \"{}\" }}", variant))
+            } else {
+                let xs: Result<Vec<String>, String> = args.iter().map(|x| ts_emit_expr(x, vars, fn_rets)).collect();
+                Ok(format!("{{ tag: \"{}\", args: [{}] }}", variant, xs?.join(", ")))
+            }
+        }
+        ExprKind::Field { target, name } => {
+            let t = ts_emit_expr(target, vars, fn_rets)?;
+            if let Ok(idx) = name.parse::<usize>() {
+                Ok(format!("{}[{}]", t, idx))
+            } else {
+                Ok(format!("{}.{}", t, name))
+            }
+        }
+        ExprKind::Index { target, index } => {
+            Ok(format!("{}[{}]", ts_emit_expr(target, vars, fn_rets)?, ts_emit_expr(index, vars, fn_rets)?))
+        }
         ExprKind::Unary { op, expr } => Ok(format!("({}{})", match op { UnOp::Neg => "-", UnOp::Not => "!" }, ts_emit_expr(expr, vars, fn_rets)?)),
         ExprKind::Binary { op, lhs, rhs } => {
             let lt = infer_expr_ctype(lhs, vars, fn_rets);
@@ -847,12 +1111,16 @@ fn ts_emit_expr(e: &Expr, vars: &HashMap<String, CType>, fn_rets: &HashMap<Strin
         }
         ExprKind::NamedCall { name, args } => {
             let al: Result<Vec<String>, String> = args.iter().map(|a| ts_emit_expr(&a.value, vars, fn_rets)).collect();
+            let al = al?;
+            if name == "len" && al.len() == 1 {
+                return Ok(format!("({}).length", al[0]));
+            }
             let mapped = match name.as_str() {
                 "abs" => "Math.abs", "sqrt" => "Math.sqrt", "sin" => "Math.sin", "cos" => "Math.cos",
                 "tan" => "Math.tan", "floor" => "Math.floor", "ceil" => "Math.ceil",
                 "min" => "Math.min", "max" => "Math.max", other => other,
             };
-            Ok(format!("{}({})", mapped, al?.join(", ")))
+            Ok(format!("{}({})", mapped, al.join(", ")))
         }
         ExprKind::If { cond, then_br, else_br } => {
             let t = then_br.tail.as_deref().ok_or("TS ternary requires tail")?;
@@ -879,8 +1147,14 @@ fn ts_emit_block(
                 vars.insert(l.name.clone(), t);
                 let _ = writeln!(out, "{}{} {} = {};", pad, if l.mutable { "let" } else { "const" }, l.name, ts_emit_expr(&l.init, vars, fn_rets)?);
             }
-            Stmt::Assign { name, value, index: None, .. } => {
+            Stmt::Assign { name, value, index: None, field: None, .. } => {
                 let _ = writeln!(out, "{}{} = {};", pad, name, ts_emit_expr(value, vars, fn_rets)?);
+            }
+            Stmt::Assign { name, value, index: None, field: Some(f), .. } => {
+                let _ = writeln!(out, "{}{}.{} = {};", pad, name, f, ts_emit_expr(value, vars, fn_rets)?);
+            }
+            Stmt::Assign { name, value, index: Some(idx), field: None, .. } => {
+                let _ = writeln!(out, "{}{}[{}] = {};", pad, name, ts_emit_expr(idx, vars, fn_rets)?, ts_emit_expr(value, vars, fn_rets)?);
             }
             Stmt::Assert { cond, .. } => {
                 let _ = writeln!(out, "{}if (!({})) throw new Error(\"assertion failed\");", pad, ts_emit_expr(cond, vars, fn_rets)?);
@@ -977,8 +1251,31 @@ impl WTy {
     fn wat(self) -> &'static str { match self { WTy::I64 => "i64", WTy::F64 => "f64" } }
 }
 
-/// Emit a real WebAssembly 1.0 binary module (`.wasm`) for numeric ALEPH functions (`i64`/`f64`,
-/// control flow `if/else`, `for`, `while`, local variables, recursion, arithmetic, comparisons).
+struct WasmMemState {
+    str_blob: Vec<u8>,
+    str_map: HashMap<String, (u32, u32)>,
+    str_locals: HashSet<String>,
+}
+
+impl WasmMemState {
+    fn new() -> Self {
+        Self { str_blob: Vec::new(), str_map: HashMap::new(), str_locals: HashSet::new() }
+    }
+    fn intern(&mut self, s: &str) -> (u32, u32) {
+        if let Some(&pair) = self.str_map.get(s) {
+            return pair;
+        }
+        let off = self.str_blob.len() as u32;
+        let len = s.len() as u32;
+        self.str_blob.extend_from_slice(s.as_bytes());
+        self.str_map.insert(s.to_string(), (off, len));
+        (off, len)
+    }
+}
+
+/// Emit a real WebAssembly 1.0 binary module (`.wasm`) with linear memory (`memory` export),
+/// bump allocator (`$heap`), interned data-section strings (`(ptr<<32)|len` fat pointers),
+/// heap-allocated `list` literals with bounds-checked indexing, `len()`, and `i64`/`f64` control flow.
 pub fn emit_wasm(prog: &Program) -> Result<Vec<u8>, String> {
     let fns: Vec<&FnDecl> = prog.items.iter().filter_map(|i| match i { Item::Fn(f) => Some(f), _ => None }).collect();
     if fns.is_empty() {
@@ -1015,24 +1312,36 @@ pub fn emit_wasm(prog: &Program) -> Result<Vec<u8>, String> {
     leb_u(fns.len() as u64, &mut sec_fn);
     for i in 0..fns.len() { leb_u(i as u64, &mut sec_fn); }
 
-    // Export section (id = 7)
+    // Memory section (id = 5): 1 page (64 KiB)
+    let sec_mem = vec![0x01, 0x00, 0x01];
+
+    // Export section (id = 7): all functions + "memory"
     let mut sec_exp = Vec::new();
-    leb_u(fns.len() as u64, &mut sec_exp);
+    leb_u((fns.len() + 1) as u64, &mut sec_exp);
     for (i, f) in fns.iter().enumerate() {
         leb_u(f.name.len() as u64, &mut sec_exp);
         sec_exp.extend_from_slice(f.name.as_bytes());
         sec_exp.push(0x00); // func export
         leb_u(i as u64, &mut sec_exp);
     }
+    leb_u(6, &mut sec_exp);
+    sec_exp.extend_from_slice(b"memory");
+    sec_exp.push(0x02); // mem export
+    sec_exp.push(0x00);
 
-    // Code section (id = 10)
+    // Code section (id = 10) — emitted first so we know final string table size!
+    let mut mem = WasmMemState::new();
     let mut sec_code = Vec::new();
     leb_u(fns.len() as u64, &mut sec_code);
     for (i, f) in fns.iter().enumerate() {
         let mut locals: HashMap<String, (u32, WTy)> = HashMap::new();
         let mut extra_locals: Vec<WTy> = Vec::new();
+        mem.str_locals.clear();
         for (pi, p) in f.params.iter().enumerate() {
             locals.insert(p.name.clone(), (pi as u32, fn_sigs[i].0[pi]));
+            if matches!(p.ty.kind, TypeKind::Str) {
+                mem.str_locals.insert(p.name.clone());
+            }
         }
         let ret_ty = fn_sigs[i].1;
         let mut body_bytes = Vec::new();
@@ -1043,6 +1352,7 @@ pub fn emit_wasm(prog: &Program) -> Result<Vec<u8>, String> {
             &mut extra_locals,
             &fn_idx,
             &fn_sigs,
+            &mut mem,
             &mut body_bytes,
         )?;
         body_bytes.push(0x0B); // end function
@@ -1058,11 +1368,27 @@ pub fn emit_wasm(prog: &Program) -> Result<Vec<u8>, String> {
         sec_code.extend_from_slice(&func_vec);
     }
 
+    // Global section (id = 6): mutable i32 $heap initialized 8-byte-aligned after string table
+    let heap_start = (((mem.str_blob.len() + 7) & !7).max(8)) as i64;
+    let mut sec_global = vec![0x01, 0x7F, 0x01, 0x41];
+    leb_i64(heap_start, &mut sec_global);
+    sec_global.push(0x0B);
+
     let mut wasm = vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
     wasm_section(1, &sec_type, &mut wasm);
     wasm_section(3, &sec_fn, &mut wasm);
+    wasm_section(5, &sec_mem, &mut wasm);
+    wasm_section(6, &sec_global, &mut wasm);
     wasm_section(7, &sec_exp, &mut wasm);
     wasm_section(10, &sec_code, &mut wasm);
+
+    // Data section (id = 11): interned UTF-8 string literals at linear offset 0
+    if !mem.str_blob.is_empty() {
+        let mut sec_data = vec![0x01, 0x00, 0x41, 0x00, 0x0B];
+        leb_u(mem.str_blob.len() as u64, &mut sec_data);
+        sec_data.extend_from_slice(&mem.str_blob);
+        wasm_section(11, &sec_data, &mut wasm);
+    }
     Ok(wasm)
 }
 
@@ -1076,11 +1402,28 @@ fn wasm_alloc_local(name: &str, ty: WTy, num_params: u32, locals: &mut HashMap<S
     idx
 }
 
+fn wasm_alloc_tmp(ty: WTy, num_params: u32, locals: &mut HashMap<String, (u32, WTy)>, extra: &mut Vec<WTy>) -> u32 {
+    let idx = num_params + extra.len() as u32;
+    extra.push(ty);
+    locals.insert(format!("__tmp_{}", idx), (idx, ty));
+    idx
+}
+
+fn wasm_is_str(e: &Expr, mem: &WasmMemState) -> bool {
+    match &e.kind {
+        ExprKind::Str(_) => true,
+        ExprKind::Var(n) => mem.str_locals.contains(n),
+        _ => false,
+    }
+}
+
 fn wasm_infer(e: &Expr, locals: &HashMap<String, (u32, WTy)>, fn_idx: &HashMap<String, u32>, fn_sigs: &[(Vec<WTy>, Option<WTy>)]) -> WTy {
     match &e.kind {
         ExprKind::Float(_, _) => WTy::F64,
+        ExprKind::Str(_) | ExprKind::List(_) | ExprKind::Index { .. } => WTy::I64,
         ExprKind::Var(n) => locals.get(n).map(|&(_, t)| t).unwrap_or(WTy::I64),
         ExprKind::NamedCall { name, .. } => {
+            if name == "len" { return WTy::I64; }
             if let Some(&id) = fn_idx.get(name) {
                 fn_sigs[id as usize].1.unwrap_or(WTy::I64)
             } else { WTy::F64 }
@@ -1099,13 +1442,16 @@ fn wasm_infer(e: &Expr, locals: &HashMap<String, (u32, WTy)>, fn_idx: &HashMap<S
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn wasm_emit_expr(
     e: &Expr,
     expect: WTy,
+    num_params: u32,
     locals: &mut HashMap<String, (u32, WTy)>,
     extra: &mut Vec<WTy>,
     fn_idx: &HashMap<String, u32>,
     fn_sigs: &[(Vec<WTy>, Option<WTy>)],
+    mem: &mut WasmMemState,
     out: &mut Vec<u8>,
 ) -> Result<(), String> {
     match &e.kind {
@@ -1131,27 +1477,85 @@ fn wasm_emit_expr(
             out.push(0x42);
             leb_i64(if *b { 1 } else { 0 }, out);
         }
+        ExprKind::Str(s) => {
+            let (off, len) = mem.intern(s);
+            let fat = ((off as i64) << 32) | (len as i64);
+            out.push(0x42);
+            leb_i64(fat, out);
+        }
+        ExprKind::List(es) => {
+            let ptr_i64 = wasm_alloc_tmp(WTy::I64, num_params, locals, extra);
+            let n = es.len();
+            out.push(0x23); out.push(0x00); // global.get $heap (i32)
+            out.push(0xAD); // i64.extend_i32_u
+            out.push(0x21); leb_u(ptr_i64 as u64, out);
+            out.push(0x23); out.push(0x00);
+            out.push(0x41); leb_i64(((1 + n) * 8) as i64, out);
+            out.push(0x6A); // i32.add
+            out.push(0x24); out.push(0x00); // global.set $heap
+            out.push(0x20); leb_u(ptr_i64 as u64, out);
+            out.push(0xA7);
+            out.push(0x42); leb_i64(n as i64, out);
+            out.push(0x37); out.push(0x03); out.push(0x00); // i64.store align=3 off=0
+            for (k, elem) in es.iter().enumerate() {
+                out.push(0x20); leb_u(ptr_i64 as u64, out);
+                out.push(0xA7);
+                wasm_emit_expr(elem, WTy::I64, num_params, locals, extra, fn_idx, fn_sigs, mem, out)?;
+                out.push(0x37); out.push(0x03); leb_u(((k + 1) * 8) as u64, out);
+            }
+            out.push(0x20); leb_u(ptr_i64 as u64, out);
+        }
+        ExprKind::Index { target, index } => {
+            let p_loc = wasm_alloc_tmp(WTy::I64, num_params, locals, extra);
+            let i_loc = wasm_alloc_tmp(WTy::I64, num_params, locals, extra);
+            wasm_emit_expr(target, WTy::I64, num_params, locals, extra, fn_idx, fn_sigs, mem, out)?;
+            out.push(0x21); leb_u(p_loc as u64, out);
+            wasm_emit_expr(index, WTy::I64, num_params, locals, extra, fn_idx, fn_sigs, mem, out)?;
+            out.push(0x21); leb_u(i_loc as u64, out);
+            // Bounds check -> trap if idx < 0 || idx >= len
+            out.push(0x20); leb_u(i_loc as u64, out);
+            out.push(0x42); leb_i64(0, out);
+            out.push(0x53); // i64.lt_s
+            out.push(0x20); leb_u(i_loc as u64, out);
+            out.push(0x20); leb_u(p_loc as u64, out);
+            out.push(0xA7);
+            out.push(0x29); out.push(0x03); out.push(0x00); // i64.load len
+            out.push(0x59); // i64.ge_s
+            out.push(0x72); // i32.or
+            out.push(0x04); out.push(0x40);
+            out.push(0x00); // unreachable
+            out.push(0x0B);
+            out.push(0x20); leb_u(p_loc as u64, out);
+            out.push(0xA7);
+            out.push(0x20); leb_u(i_loc as u64, out);
+            out.push(0xA7);
+            out.push(0x41); leb_i64(8, out);
+            out.push(0x6C); // i32.mul
+            out.push(0x6A); // i32.add
+            out.push(0x29); out.push(0x03); out.push(0x08); // i64.load off=8
+            if expect == WTy::F64 { out.push(0xB9); }
+        }
         ExprKind::Var(n) => {
             let &(idx, ty) = locals.get(n).ok_or_else(|| format!("undefined local '{}' in WASM emit", n))?;
             out.push(0x20); // local.get
             leb_u(idx as u64, out);
-            if ty == WTy::I64 && expect == WTy::F64 { out.push(0xB9); } // f64.convert_i64_s
-            if ty == WTy::F64 && expect == WTy::I64 { out.push(0xB0); } // i64.trunc_f64_s
+            if ty == WTy::I64 && expect == WTy::F64 { out.push(0xB9); }
+            if ty == WTy::F64 && expect == WTy::I64 { out.push(0xB0); }
         }
         ExprKind::Unary { op: UnOp::Neg, expr } => {
             if expect == WTy::F64 {
-                wasm_emit_expr(expr, WTy::F64, locals, extra, fn_idx, fn_sigs, out)?;
-                out.push(0x9A); // f64.neg
+                wasm_emit_expr(expr, WTy::F64, num_params, locals, extra, fn_idx, fn_sigs, mem, out)?;
+                out.push(0x9A);
             } else {
                 out.push(0x42); leb_i64(0, out);
-                wasm_emit_expr(expr, WTy::I64, locals, extra, fn_idx, fn_sigs, out)?;
-                out.push(0x7D); // i64.sub
+                wasm_emit_expr(expr, WTy::I64, num_params, locals, extra, fn_idx, fn_sigs, mem, out)?;
+                out.push(0x7D);
             }
         }
         ExprKind::Unary { op: UnOp::Not, expr } => {
-            wasm_emit_expr(expr, WTy::I64, locals, extra, fn_idx, fn_sigs, out)?;
-            out.push(0x50); // i64.eqz (produces i32)
-            out.push(0xAC); // i64.extend_i32_u
+            wasm_emit_expr(expr, WTy::I64, num_params, locals, extra, fn_idx, fn_sigs, mem, out)?;
+            out.push(0x50);
+            out.push(0xAC);
         }
         ExprKind::Binary { op, lhs, rhs } => {
             let is_cmp = matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge);
@@ -1160,13 +1564,13 @@ fn wasm_emit_expr(
                 || (!is_cmp && expect == WTy::F64)
             { WTy::F64 } else { WTy::I64 };
             if matches!(op, BinOp::And | BinOp::Or) {
-                wasm_emit_expr(lhs, WTy::I64, locals, extra, fn_idx, fn_sigs, out)?;
-                wasm_emit_expr(rhs, WTy::I64, locals, extra, fn_idx, fn_sigs, out)?;
-                out.push(if *op == BinOp::And { 0x83 } else { 0x84 }); // i64.and / i64.or
+                wasm_emit_expr(lhs, WTy::I64, num_params, locals, extra, fn_idx, fn_sigs, mem, out)?;
+                wasm_emit_expr(rhs, WTy::I64, num_params, locals, extra, fn_idx, fn_sigs, mem, out)?;
+                out.push(if *op == BinOp::And { 0x83 } else { 0x84 });
                 return Ok(());
             }
-            wasm_emit_expr(lhs, op_ty, locals, extra, fn_idx, fn_sigs, out)?;
-            wasm_emit_expr(rhs, op_ty, locals, extra, fn_idx, fn_sigs, out)?;
+            wasm_emit_expr(lhs, op_ty, num_params, locals, extra, fn_idx, fn_sigs, mem, out)?;
+            wasm_emit_expr(rhs, op_ty, num_params, locals, extra, fn_idx, fn_sigs, mem, out)?;
             match (op_ty, op) {
                 (WTy::I64, BinOp::Add) => out.push(0x7C),
                 (WTy::I64, BinOp::Sub) => out.push(0x7D),
@@ -1194,48 +1598,62 @@ fn wasm_emit_expr(
             if op_ty == WTy::I64 && !is_cmp && expect == WTy::F64 { out.push(0xB9); }
         }
         ExprKind::NamedCall { name, args } => {
+            if name == "len" && args.len() == 1 {
+                let is_s = wasm_is_str(&args[0].value, mem);
+                wasm_emit_expr(&args[0].value, WTy::I64, num_params, locals, extra, fn_idx, fn_sigs, mem, out)?;
+                if is_s {
+                    out.push(0x42); leb_i64(0xFFFF_FFFF, out);
+                    out.push(0x83);
+                } else {
+                    out.push(0xA7);
+                    out.push(0x29); out.push(0x03); out.push(0x00);
+                }
+                if expect == WTy::F64 { out.push(0xB9); }
+                return Ok(());
+            }
             if name == "sqrt" && args.len() == 1 {
-                wasm_emit_expr(&args[0].value, WTy::F64, locals, extra, fn_idx, fn_sigs, out)?;
-                out.push(0x9F); // f64.sqrt
+                wasm_emit_expr(&args[0].value, WTy::F64, num_params, locals, extra, fn_idx, fn_sigs, mem, out)?;
+                out.push(0x9F);
                 if expect == WTy::I64 { out.push(0xB0); }
                 return Ok(());
             }
             if name == "abs" && args.len() == 1 {
-                wasm_emit_expr(&args[0].value, WTy::F64, locals, extra, fn_idx, fn_sigs, out)?;
-                out.push(0x99); // f64.abs
+                wasm_emit_expr(&args[0].value, WTy::F64, num_params, locals, extra, fn_idx, fn_sigs, mem, out)?;
+                out.push(0x99);
                 if expect == WTy::I64 { out.push(0xB0); }
                 return Ok(());
             }
             let &fid = fn_idx.get(name).ok_or_else(|| format!("unknown fn '{}' in WASM emitter", name))?;
             let (ps, rty) = &fn_sigs[fid as usize];
             for (a, pty) in args.iter().zip(ps.iter()) {
-                wasm_emit_expr(&a.value, *pty, locals, extra, fn_idx, fn_sigs, out)?;
+                wasm_emit_expr(&a.value, *pty, num_params, locals, extra, fn_idx, fn_sigs, mem, out)?;
             }
-            out.push(0x10); // call
+            out.push(0x10);
             leb_u(fid as u64, out);
             if *rty == Some(WTy::I64) && expect == WTy::F64 { out.push(0xB9); }
             if *rty == Some(WTy::F64) && expect == WTy::I64 { out.push(0xB0); }
         }
         ExprKind::If { cond, then_br, else_br } => {
-            wasm_emit_expr(cond, WTy::I64, locals, extra, fn_idx, fn_sigs, out)?;
-            out.push(0x42); leb_i64(0, out); out.push(0x52); // != 0 -> i32
-            out.push(0x04); // if
+            wasm_emit_expr(cond, WTy::I64, num_params, locals, extra, fn_idx, fn_sigs, mem, out)?;
+            out.push(0x42); leb_i64(0, out); out.push(0x52);
+            out.push(0x04);
             out.push(expect.byte());
-            wasm_emit_block(then_br, Some(expect), locals, extra, fn_idx, fn_sigs, out)?;
-            out.push(0x05); // else
+            wasm_emit_block(then_br, Some(expect), locals, extra, fn_idx, fn_sigs, mem, out)?;
+            out.push(0x05);
             if let Some(el) = else_br {
-                wasm_emit_block(el, Some(expect), locals, extra, fn_idx, fn_sigs, out)?;
+                wasm_emit_block(el, Some(expect), locals, extra, fn_idx, fn_sigs, mem, out)?;
             } else {
                 if expect == WTy::F64 { out.push(0x44); out.extend_from_slice(&0.0f64.to_le_bytes()); }
                 else { out.push(0x42); leb_i64(0, out); }
             }
-            out.push(0x0B); // end
+            out.push(0x0B);
         }
         other => return Err(format!("unsupported expression in WASM emitter: {:?}", other)),
     }
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn wasm_emit_block(
     b: &Block,
     ret_ty: Option<WTy>,
@@ -1243,6 +1661,7 @@ fn wasm_emit_block(
     extra: &mut Vec<WTy>,
     fn_idx: &HashMap<String, u32>,
     fn_sigs: &[(Vec<WTy>, Option<WTy>)],
+    mem: &mut WasmMemState,
     out: &mut Vec<u8>,
 ) -> Result<(), String> {
     let num_params = (locals.len() - extra.len()) as u32;
@@ -1254,95 +1673,131 @@ fn wasm_emit_block(
                     Some(_) => WTy::I64,
                     None => wasm_infer(&l.init, locals, fn_idx, fn_sigs),
                 };
+                if matches!(l.ty.as_ref().map(|t| &t.kind), Some(TypeKind::Str)) || wasm_is_str(&l.init, mem) {
+                    mem.str_locals.insert(l.name.clone());
+                }
                 let idx = wasm_alloc_local(&l.name, ty, num_params, locals, extra);
-                wasm_emit_expr(&l.init, ty, locals, extra, fn_idx, fn_sigs, out)?;
-                out.push(0x21); // local.set
-                leb_u(idx as u64, out);
-            }
-            Stmt::Assign { name, value, index: None, .. } => {
-                let &(idx, ty) = locals.get(name).ok_or_else(|| format!("undefined local '{}'", name))?;
-                wasm_emit_expr(value, ty, locals, extra, fn_idx, fn_sigs, out)?;
+                wasm_emit_expr(&l.init, ty, num_params, locals, extra, fn_idx, fn_sigs, mem, out)?;
                 out.push(0x21);
                 leb_u(idx as u64, out);
             }
+            Stmt::Assign { name, value, index: None, field: None, .. } => {
+                let &(idx, ty) = locals.get(name).ok_or_else(|| format!("undefined local '{}'", name))?;
+                if wasm_is_str(value, mem) {
+                    mem.str_locals.insert(name.clone());
+                }
+                wasm_emit_expr(value, ty, num_params, locals, extra, fn_idx, fn_sigs, mem, out)?;
+                out.push(0x21);
+                leb_u(idx as u64, out);
+            }
+            Stmt::Assign { name, value, index: Some(index), field: None, .. } => {
+                let &(p_idx, _) = locals.get(name).ok_or_else(|| format!("undefined local '{}'", name))?;
+                let i_loc = wasm_alloc_tmp(WTy::I64, num_params, locals, extra);
+                wasm_emit_expr(index, WTy::I64, num_params, locals, extra, fn_idx, fn_sigs, mem, out)?;
+                out.push(0x21); leb_u(i_loc as u64, out);
+                // Bounds check -> trap if idx < 0 || idx >= len
+                out.push(0x20); leb_u(i_loc as u64, out);
+                out.push(0x42); leb_i64(0, out);
+                out.push(0x53); // i64.lt_s
+                out.push(0x20); leb_u(i_loc as u64, out);
+                out.push(0x20); leb_u(p_idx as u64, out);
+                out.push(0xA7);
+                out.push(0x29); out.push(0x03); out.push(0x00); // i64.load len
+                out.push(0x59); // i64.ge_s
+                out.push(0x72); // i32.or
+                out.push(0x04); out.push(0x40);
+                out.push(0x00); // unreachable
+                out.push(0x0B);
+                out.push(0x20); leb_u(p_idx as u64, out);
+                out.push(0xA7);
+                out.push(0x20); leb_u(i_loc as u64, out);
+                out.push(0xA7);
+                out.push(0x41); leb_i64(8, out);
+                out.push(0x6C); // i32.mul
+                out.push(0x6A); // i32.add
+                wasm_emit_expr(value, WTy::I64, num_params, locals, extra, fn_idx, fn_sigs, mem, out)?;
+                out.push(0x37); out.push(0x03); out.push(0x08); // i64.store off=8
+            }
             Stmt::Return { value: Some(v), .. } => {
                 let rt = ret_ty.unwrap_or(WTy::I64);
-                wasm_emit_expr(v, rt, locals, extra, fn_idx, fn_sigs, out)?;
-                out.push(0x0F); // return
+                wasm_emit_expr(v, rt, num_params, locals, extra, fn_idx, fn_sigs, mem, out)?;
+                out.push(0x0F);
             }
             Stmt::Return { value: None, .. } => {
                 out.push(0x0F);
             }
             Stmt::While { cond, body, .. } => {
-                out.push(0x02); out.push(0x40); // block void
-                out.push(0x03); out.push(0x40); // loop void
-                wasm_emit_expr(cond, WTy::I64, locals, extra, fn_idx, fn_sigs, out)?;
-                out.push(0x50); // i64.eqz
-                out.push(0x0D); out.push(1); // br_if 1 (exit block)
-                wasm_emit_block(body, None, locals, extra, fn_idx, fn_sigs, out)?;
-                out.push(0x0C); out.push(0); // br 0 (continue loop)
-                out.push(0x0B); // end loop
-                out.push(0x0B); // end block
+                out.push(0x02); out.push(0x40);
+                out.push(0x03); out.push(0x40);
+                wasm_emit_expr(cond, WTy::I64, num_params, locals, extra, fn_idx, fn_sigs, mem, out)?;
+                out.push(0x50);
+                out.push(0x0D); out.push(1);
+                wasm_emit_block(body, None, locals, extra, fn_idx, fn_sigs, mem, out)?;
+                out.push(0x0C); out.push(0);
+                out.push(0x0B); out.push(0x0B);
             }
             Stmt::For { var, start, end, inclusive, body, .. } => {
                 let v_idx = wasm_alloc_local(var, WTy::I64, num_params, locals, extra);
                 let end_tmp = format!("__for_end_{}", extra.len());
                 let e_idx = wasm_alloc_local(&end_tmp, WTy::I64, num_params, locals, extra);
-                wasm_emit_expr(start, WTy::I64, locals, extra, fn_idx, fn_sigs, out)?;
+                wasm_emit_expr(start, WTy::I64, num_params, locals, extra, fn_idx, fn_sigs, mem, out)?;
                 out.push(0x21); leb_u(v_idx as u64, out);
-                wasm_emit_expr(end, WTy::I64, locals, extra, fn_idx, fn_sigs, out)?;
+                wasm_emit_expr(end, WTy::I64, num_params, locals, extra, fn_idx, fn_sigs, mem, out)?;
                 out.push(0x21); leb_u(e_idx as u64, out);
-                out.push(0x02); out.push(0x40); // block
-                out.push(0x03); out.push(0x40); // loop
+                out.push(0x02); out.push(0x40);
+                out.push(0x03); out.push(0x40);
                 out.push(0x20); leb_u(v_idx as u64, out);
                 out.push(0x20); leb_u(e_idx as u64, out);
-                out.push(if *inclusive { 0x55 } else { 0x59 }); // gt_s / ge_s -> break
+                out.push(if *inclusive { 0x55 } else { 0x59 });
                 out.push(0x0D); out.push(1);
-                wasm_emit_block(body, None, locals, extra, fn_idx, fn_sigs, out)?;
+                wasm_emit_block(body, None, locals, extra, fn_idx, fn_sigs, mem, out)?;
                 out.push(0x20); leb_u(v_idx as u64, out);
                 out.push(0x42); leb_i64(1, out);
-                out.push(0x7C); // i64.add
+                out.push(0x7C);
                 out.push(0x21); leb_u(v_idx as u64, out);
                 out.push(0x0C); out.push(0);
                 out.push(0x0B); out.push(0x0B);
             }
             Stmt::Expr { expr, .. } => {
                 if let ExprKind::If { cond, then_br, else_br } = &expr.kind {
-                    wasm_emit_expr(cond, WTy::I64, locals, extra, fn_idx, fn_sigs, out)?;
+                    wasm_emit_expr(cond, WTy::I64, num_params, locals, extra, fn_idx, fn_sigs, mem, out)?;
                     out.push(0x42); leb_i64(0, out); out.push(0x52);
-                    out.push(0x04); out.push(0x40); // void if
-                    wasm_emit_block(then_br, None, locals, extra, fn_idx, fn_sigs, out)?;
+                    out.push(0x04); out.push(0x40);
+                    wasm_emit_block(then_br, None, locals, extra, fn_idx, fn_sigs, mem, out)?;
                     if let Some(el) = else_br {
                         out.push(0x05);
-                        wasm_emit_block(el, None, locals, extra, fn_idx, fn_sigs, out)?;
+                        wasm_emit_block(el, None, locals, extra, fn_idx, fn_sigs, mem, out)?;
                     }
                     out.push(0x0B);
                 } else {
                     let t = wasm_infer(expr, locals, fn_idx, fn_sigs);
-                    wasm_emit_expr(expr, t, locals, extra, fn_idx, fn_sigs, out)?;
-                    out.push(0x1A); // drop
+                    wasm_emit_expr(expr, t, num_params, locals, extra, fn_idx, fn_sigs, mem, out)?;
+                    out.push(0x1A);
                 }
             }
-            Stmt::Out { .. } | Stmt::Assert { .. } => { /* ignored in pure numeric WASM module */ }
+            Stmt::Out { .. } | Stmt::Assert { .. } => { /* ignored in pure WASM module */ }
             other => return Err(format!("unsupported statement in WASM emitter: {:?}", other)),
         }
     }
     if let Some(t) = &b.tail {
         if let Some(rt) = ret_ty {
-            wasm_emit_expr(t, rt, locals, extra, fn_idx, fn_sigs, out)?;
+            wasm_emit_expr(t, rt, num_params, locals, extra, fn_idx, fn_sigs, mem, out)?;
         } else {
             let it = wasm_infer(t, locals, fn_idx, fn_sigs);
-            wasm_emit_expr(t, it, locals, extra, fn_idx, fn_sigs, out)?;
+            wasm_emit_expr(t, it, num_params, locals, extra, fn_idx, fn_sigs, mem, out)?;
             out.push(0x1A);
         }
     }
     Ok(())
 }
 
-/// Emit human-readable WebAssembly Text (`.wat`) listing signatures and binary size.
+/// Emit human-readable WebAssembly Text (`.wat`) listing memory, globals, signatures, and binary size.
 pub fn emit_wat(prog: &Program) -> Result<String, String> {
     let wasm = emit_wasm(prog)?;
-    let mut out = format!(";; Generated by ALEPH v0.7.0 WAT/WASM Backend ({} bytes binary)\n(module\n", wasm.len());
+    let mut out = format!(
+        ";; Generated by ALEPH v0.8.0 WAT/WASM Backend ({} bytes binary)\n(module\n  (memory (export \"memory\") 1)\n  (global $heap (mut i32))\n",
+        wasm.len()
+    );
     for it in &prog.items {
         if let Item::Fn(f) = it {
             let ps: Vec<String> = f.params.iter().map(|p| {
