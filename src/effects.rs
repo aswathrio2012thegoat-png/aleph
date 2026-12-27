@@ -23,6 +23,7 @@ pub const EFF_NET: u8 = 1 << 2;
 pub const EFF_CONC: u8 = 1 << 3;
 pub const EFF_MUT: u8 = 1 << 4;
 pub const EFF_HOLE: u8 = 1 << 5;
+pub const EFF_AGENT: u8 = 1 << 6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct EffectSet(pub u8);
@@ -49,6 +50,7 @@ impl EffectSet {
         if self.0 & EFF_CONC != 0 { out.push("conc"); }
         if self.0 & EFF_MUT != 0 { out.push("mut"); }
         if self.0 & EFF_HOLE != 0 { out.push("hole"); }
+        if self.0 & EFF_AGENT != 0 { out.push("agent"); }
         out
     }
 
@@ -71,6 +73,8 @@ fn builtin_effect(name: &str) -> EffectSet {
         }
         "chan_new" | "chan_send" | "chan_recv" | "par_apply" | "par_map" => EffectSet(EFF_CONC),
         "db_insert" | "db_delete" | "qt_insert" | "bloom_insert" | "lru_put" => EffectSet(EFF_MUT),
+        "ctx_new" | "ctx_put" | "ctx_get" | "ctx_tokens" | "ctx_compact"
+        | "tool_call" | "validate_schema" | "json_repair" => EffectSet(EFF_AGENT),
         _ => EffectSet::PURE,
     }
 }

@@ -425,6 +425,90 @@
           "type": "OBJECT",
           "properties": {}
         }
+      },
+      {
+        "name": "aleph_hole_fill",
+        "description": "Fill a named hole(\"name\") expression in ALEPH source, re-parse, re-verify with parallel prover + effects, and return updated code + remaining holes + cert digest.",
+        "parameters": {
+          "type": "OBJECT",
+          "properties": {
+            "code": {
+              "type": "STRING",
+              "description": "ALEPH (.al) source containing hole(\"name\")."
+            },
+            "hole": {
+              "type": "STRING",
+              "description": "Hole label to replace (or 'unnamed' for bare hole())."
+            },
+            "expr": {
+              "type": "STRING",
+              "description": "Replacement ALEPH expression."
+            }
+          },
+          "required": [
+            "code",
+            "hole",
+            "expr"
+          ]
+        }
+      },
+      {
+        "name": "aleph_json_repair",
+        "description": "Repair common malformed LLM JSON (markdown fences, // comments, single/smart quotes, bare keys, trailing commas, unclosed braces) and strictly validate per RFC 8259.",
+        "parameters": {
+          "type": "OBJECT",
+          "properties": {
+            "raw": {
+              "type": "STRING",
+              "description": "Raw or malformed JSON text."
+            }
+          },
+          "required": [
+            "raw"
+          ]
+        }
+      },
+      {
+        "name": "aleph_ir_query",
+        "description": "Query or fold ALEPH's effect-aware IR1 (ops: 'pure_fns', 'with_effect', 'deps', 'fold', 'match_arms').",
+        "parameters": {
+          "type": "OBJECT",
+          "properties": {
+            "code": {
+              "type": "STRING",
+              "description": "ALEPH (.al) source code."
+            },
+            "op": {
+              "type": "STRING",
+              "description": "Query op: 'pure_fns', 'with_effect', 'deps', 'fold', or 'match_arms'."
+            },
+            "arg": {
+              "type": "STRING",
+              "description": "Optional op argument (e.g. effect tag for 'with_effect')."
+            }
+          },
+          "required": [
+            "code",
+            "op"
+          ]
+        }
+      },
+      {
+        "name": "aleph_bundle",
+        "description": "Emit a self-verifying portable @ALEPH-BUNDLE-1 (source + @ALC1 + @IR1 + effects + @ALEPH-CERT-1), or verify an existing bundle when 'bundle' is supplied.",
+        "parameters": {
+          "type": "OBJECT",
+          "properties": {
+            "code": {
+              "type": "STRING",
+              "description": "ALEPH (.al) source code (required when emitting)."
+            },
+            "bundle": {
+              "type": "STRING",
+              "description": "Optional @ALEPH-BUNDLE-1 JSON string to independently verify."
+            }
+          }
+        }
       }
     ]
   }

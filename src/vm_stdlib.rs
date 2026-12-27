@@ -22,6 +22,7 @@ pub enum HandleKind {
     Bloom,
     Lru,
     Channel,
+    AgentCtx,
 }
 
 impl fmt::Display for HandleKind {
@@ -33,6 +34,7 @@ impl fmt::Display for HandleKind {
             HandleKind::Bloom => write!(f, "bloom"),
             HandleKind::Lru => write!(f, "lru"),
             HandleKind::Channel => write!(f, "chan"),
+            HandleKind::AgentCtx => write!(f, "ctx"),
         }
     }
 }
@@ -45,6 +47,7 @@ pub struct RuntimeHandles {
     blooms: Vec<BloomFilter>,
     lrus: Vec<LruCache<String, Value>>,
     chans: Vec<(mpsc::SyncSender<Value>, mpsc::Receiver<Value>)>,
+    ctxs: Vec<crate::ai_runtime::AgentContext>,
 }
 
 fn opt_some(v: Value) -> Value {
@@ -673,6 +676,88 @@ pub fn call_stdlib_builtin(name: &str, args: &[Value], handles: &mut RuntimeHand
                 let e = require_str(&args[1], "pkg_verify_digest")?;
                 Ok(Value::Bool(stdlib::pkg_verify_digest(&s, &e)))
             })()
+        }
+
+        // ── Phase 8 AI-Agent Primitives: json_repair, validate_schema, tool_call, ctx_* ──
+        "json_repair" => {
+            if args.len() != 1 { return Some(Err("json_repair expects (raw_str)".into())); }
+            match require_str(&args[0], "json_repair") {
+                Ok(raw) => match crate::ai_runtime::json_repair(&raw) {
+                    Ok(j) => Ok(res_ok(json_to_value(&j))),
+                    Err(e) => Ok(res_err(e)),
+                },
+                Err(e) => Err(e),
+            }
+        }
+        "validate_schema" => {
+            if args.len() != 2 { return Some(Err("validate_schema expects (value, schema_map)".into())); }
+            (|| {
+                let v = value_to_json(&args[0])?;
+                let sc = value_to_json(&args[1])?;
+                match crate::ai_runtime::validate_schema(&v, &sc) {
+                    Ok(()) => Ok(res_ok(Value::Bool(true))),
+                    Err(e) => Ok(res_err(e)),
+                }
+            })()
+        }
+        "tool_call" => {
+            if args.len() != 3 { return Some(Err("tool_call expects (tool_name, args_map, schema_map)".into())); }
+            (|| {
+                let tname = require_str(&args[0], "tool_call")?;
+                let av = value_to_json(&args[1])?;
+                let sc = value_to_json(&args[2])?;
+                if let Err(e) = crate::ai_runtime::validate_schema(&av, &sc) {
+                    return Ok(res_err(format!("schema error for tool '{}': {}", tname, e)));
+                }
+                let mut out = BTreeMap::new();
+                out.insert(MapKey::Str("tool".into()), Value::Str(tname));
+                out.insert(MapKey::Str("validated".into()), Value::Bool(true));
+                out.insert(MapKey::Str("args".into()), args[1].clone());
+                Ok(res_ok(Value::Map(out)))
+            })()
+        }
+        "ctx_new" => {
+            if args.len() != 1 { return Some(Err("ctx_new expects (max_tokens)".into())); }
+            if handles.ctxs.len() >= MAX_HANDLES { return Some(Err("handle limit exceeded".into())); }
+            (|| {
+                let cap = args[0].as_u64()? as usize;
+                let id = handles.ctxs.len();
+                handles.ctxs.push(crate::ai_runtime::AgentContext::new(cap));
+                Ok(Value::Handle(HandleKind::AgentCtx, id))
+            })()
+        }
+        "ctx_put" => {
+            if args.len() != 3 { return Some(Err("ctx_put expects (ctx, key, text)".into())); }
+            (|| {
+                let id = require_handle(&args[0], HandleKind::AgentCtx)?;
+                let k = require_str(&args[1], "ctx_put")?;
+                let txt = require_str(&args[2], "ctx_put")?;
+                handles.ctxs.get_mut(id).ok_or("invalid ctx handle")?.put(k, txt);
+                Ok(Value::Void)
+            })()
+        }
+        "ctx_get" => {
+            if args.len() != 2 { return Some(Err("ctx_get expects (ctx, key)".into())); }
+            (|| {
+                let id = require_handle(&args[0], HandleKind::AgentCtx)?;
+                let k = require_str(&args[1], "ctx_get")?;
+                match handles.ctxs.get(id).ok_or("invalid ctx handle")?.get(&k) {
+                    Some(s) => Ok(opt_some(Value::Str(s.to_string()))),
+                    None => Ok(opt_none()),
+                }
+            })()
+        }
+        "ctx_tokens" => {
+            if args.len() != 1 { return Some(Err("ctx_tokens expects (ctx)".into())); }
+            require_handle(&args[0], HandleKind::AgentCtx)
+                .and_then(|id| handles.ctxs.get(id).ok_or_else(|| "invalid ctx handle".to_string()))
+                .map(|c| Value::Int(c.tokens() as i64))
+        }
+        "ctx_compact" => {
+            if args.len() != 1 { return Some(Err("ctx_compact expects (ctx)".into())); }
+            require_handle(&args[0], HandleKind::AgentCtx)
+                .and_then(|id| handles.ctxs.get_mut(id).ok_or_else(|| "invalid ctx handle".to_string()))
+                .map(|c| Value::Int(c.compact() as i64))
         }
 
         _ => return None,

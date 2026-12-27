@@ -278,6 +278,41 @@ pub fn tools_list_json() -> Json {
             vec![],
             vec![],
         ),
+        tool(
+            "aleph_hole_fill",
+            "Fill a named hole(\"name\") expression in ALEPH source, re-parse, re-verify with parallel prover + effects, and return updated code + remaining holes + cert digest.",
+            vec![
+                ("code", prop_str("ALEPH (.al) source containing hole(\"name\").")),
+                ("hole", prop_str("Hole label to replace (or 'unnamed' for bare hole()).")),
+                ("expr", prop_str("Replacement ALEPH expression.")),
+            ],
+            vec!["code", "hole", "expr"],
+        ),
+        tool(
+            "aleph_json_repair",
+            "Repair common malformed LLM JSON (markdown fences, // comments, single/smart quotes, bare keys, trailing commas, unclosed braces) and strictly validate per RFC 8259.",
+            vec![("raw", prop_str("Raw or malformed JSON text."))],
+            vec!["raw"],
+        ),
+        tool(
+            "aleph_ir_query",
+            "Query or fold ALEPH's effect-aware IR1 (ops: 'pure_fns', 'with_effect', 'deps', 'fold', 'match_arms').",
+            vec![
+                ("code", prop_str("ALEPH (.al) source code.")),
+                ("op", prop_str("Query op: 'pure_fns', 'with_effect', 'deps', 'fold', or 'match_arms'.")),
+                ("arg", prop_str("Optional op argument (e.g. effect tag for 'with_effect').")),
+            ],
+            vec!["code", "op"],
+        ),
+        tool(
+            "aleph_bundle",
+            "Emit a self-verifying portable @ALEPH-BUNDLE-1 (source + @ALC1 + @IR1 + effects + @ALEPH-CERT-1), or verify an existing bundle when 'bundle' is supplied.",
+            vec![
+                ("code", prop_str("ALEPH (.al) source code (required when emitting).")),
+                ("bundle", prop_str("Optional @ALEPH-BUNDLE-1 JSON string to independently verify.")),
+            ],
+            vec![],
+        ),
     ])
 }
 
@@ -607,7 +642,7 @@ fn audit_text() -> String {
     for (n, d) in stdlib::stdlib_domains() {
         out.push_str(&format!("  - {:<12}: {}\n", n, d));
     }
-    out.push_str(&format!("Emit targets: c, rust, wasm, wat, python, ts | Certs: @ALEPH-CERT-1\nShared IR: {} | AI codec: @ALC1 | MCP server: stdio JSON-RPC 2.0 (23 tools)", ir::IR_VERSION));
+    out.push_str(&format!("Emit targets: c, rust, wasm, wat, python, ts | Certs: @ALEPH-CERT-1\nShared IR: {} | AI codec: @ALC1 | MCP server: stdio JSON-RPC 2.0 (27 tools)", ir::IR_VERSION));
     out
 }
 
@@ -796,6 +831,29 @@ fn exec_tool(name: &str, args: &Json) -> Result<String, String> {
             }
         }
         "aleph_grammar" => Ok(crate::effects::GRAMMAR_CARD_V08.to_string()),
+        "aleph_hole_fill" => {
+            let code = req_str(args, "code")?;
+            let hole = req_str(args, "hole")?;
+            let expr = req_str(args, "expr")?;
+            Ok(crate::ai_runtime::fill_hole_in_source(code, hole, expr)?.stringify())
+        }
+        "aleph_json_repair" => {
+            let raw = req_str(args, "raw")?;
+            Ok(crate::ai_runtime::json_repair(raw)?.stringify())
+        }
+        "aleph_ir_query" => {
+            let code = req_str(args, "code")?;
+            let op = req_str(args, "op")?;
+            let arg = args.get("arg").and_then(|v| v.as_str());
+            Ok(crate::ai_runtime::ir_query(code, op, arg)?.stringify())
+        }
+        "aleph_bundle" => {
+            if let Some(bstr) = args.get("bundle").and_then(|v| v.as_str()) {
+                return crate::ai_runtime::verify_portable_bundle(bstr);
+            }
+            let code = req_str(args, "code")?;
+            Ok(crate::ai_runtime::emit_portable_bundle(code)?.stringify())
+        }
         "aleph_stdlib" => {
             let op = req_str(args, "op")?;
             let str_args: Vec<String> = args

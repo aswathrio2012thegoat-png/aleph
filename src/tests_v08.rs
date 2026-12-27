@@ -740,9 +740,9 @@ fn with_hole(flag: bool) -> int {
     let md_loud = repl_lsp::lsp_hover_markdown(hov_src, 3, 3).unwrap();
     assert!(md_loud.contains("effects: io"), "md={}", md_loud);
 
-    // MCP exposes 23 tools + aleph://spec/grammar resource + working new tool handlers
+    // MCP exposes 23+ tools (27 in Phase 8) + aleph://spec/grammar resource + working new tool handlers
     let tools = mcp::tools_list_json();
-    assert_eq!(tools.as_arr().unwrap().len(), 23);
+    assert!(tools.as_arr().unwrap().len() >= 23);
 
     let (eff_out, eff_err) = mcp::dispatch_tool(
         "aleph_effects",
@@ -846,6 +846,89 @@ fn main() {
     }
     assert!(saw_struct && saw_enum && saw_result && saw_map, "missing v0.8 corpus categories");
 }
+
+#[test]
+fn v08_phase8_ai_agent_runtime_bundle_and_mcp() {
+    use crate::ai_runtime;
+    use crate::effects;
+    use crate::json::{parse_json, Json};
+    use crate::mcp;
+
+    // 1. VM builtins: json_repair, validate_schema, tool_call, ctx_new/put/get/tokens/compact + agent effect
+    let src = r#"
+fn agent_demo() -> int {
+  let repaired = unwrap(json_repair("```json\n{name: 'aleph', score: 42, // note\n}\n```"))
+  let schema = {
+    "type": "map",
+    "required": ["name", "score"],
+    "properties": {
+      "name": {"type": "str"},
+      "score": {"type": "int", "min": 0, "max": 100}
+    }
+  }
+  let ok_call = tool_call("grade", repaired, schema)
+  let bad_call = tool_call("grade", {"name": "aleph", "score": 999}, schema)
+  out is_ok(ok_call)
+  out is_err(bad_call)
+
+  let ctx = ctx_new(16)
+  ctx_put(ctx, "old", "one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty")
+  ctx_put(ctx, "new", "keep me")
+  out ctx_compact(ctx) >= 1
+  out is_none(ctx_get(ctx, "old"))
+  out unwrap(ctx_get(ctx, "new"))
+  return repaired["score"]
+}
+
+fn main() {
+  out agent_demo()
+}
+"#;
+    let prog = parse(src).unwrap();
+    let effs = effects::infer_effects(&prog);
+    let names = effs["agent_demo"].names();
+    assert!(names.contains(&"agent") && names.contains(&"io"), "effs={:?}", names);
+    let res = check_and_run(src);
+    assert_eq!(res.outputs, vec!["true", "true", "true", "true", "keep me", "42"]);
+
+    // 2. Closed-loop hole fill: fill hole -> verify -> zero remaining holes -> valid cert digest
+    let hole_src = "fn inc(x: int[0..10]) -> int post result > x {\n  return hole(\"body\")\n}\n";
+    let filled = ai_runtime::fill_hole_in_source(hole_src, "body", "x + 1").unwrap();
+    assert_eq!(filled.get("remaining_holes").unwrap().as_arr().unwrap().len(), 0);
+    assert_eq!(filled.get("verification").unwrap().get("ok").unwrap().as_bool(), Some(true));
+    assert!(filled.get("certificate_sha256").unwrap().as_str().unwrap().len() == 64);
+
+    // 3. IR1 query engine (pure_fns, with_effect, match_arms, fold)
+    let q_src = "enum E { A, B(int) }\nfn f(e: E) -> int { return match e { E::A => 1 + 2, E::B(x) => x } }\nfn g() { out f(E::A) }\n";
+    let q_pure = ai_runtime::ir_query(q_src, "pure_fns", None).unwrap();
+    assert_eq!(q_pure.get("pure_fns").unwrap().as_arr().unwrap().len(), 1);
+    let q_io = ai_runtime::ir_query(q_src, "with_effect", Some("io")).unwrap();
+    assert_eq!(q_io.get("functions").unwrap().as_arr().unwrap()[0].as_str(), Some("g"));
+    let q_match = ai_runtime::ir_query(q_src, "match_arms", None).unwrap();
+    assert_eq!(q_match.get("match_sites").unwrap().as_arr().unwrap().len(), 1);
+    let q_fold = ai_runtime::ir_query(q_src, "fold", None).unwrap();
+    assert!(q_fold.get("folded_nodes").unwrap().as_f64().unwrap() >= 1.0);
+
+    // 4. Portable self-verifying @ALEPH-BUNDLE-1 + tamper rejection
+    let b_src = "fn sq(x: int[1..5]) -> int post result >= 1 { x * x }\n";
+    let bundle = ai_runtime::emit_portable_bundle(b_src).unwrap().stringify();
+    assert!(ai_runtime::verify_portable_bundle(&bundle).unwrap().starts_with("BUNDLE_VALID"));
+    let tampered = bundle.replace("x * x", "x + x");
+    assert!(ai_runtime::verify_portable_bundle(&tampered).is_err());
+
+    // 5. MCP now exposes 27 tools incl. aleph_hole_fill, aleph_json_repair, aleph_ir_query, aleph_bundle
+    assert_eq!(mcp::tools_list_json().as_arr().unwrap().len(), 27);
+    let (jr, jr_err) = mcp::dispatch_tool("aleph_json_repair", &Json::obj(vec![("raw", Json::s("{a: 1, b: [2, 3,]"))]));
+    assert!(!jr_err && parse_json(&jr).unwrap().get("a").unwrap().as_f64() == Some(1.0), "jr={}", jr);
+    let (hf, hf_err) = mcp::dispatch_tool(
+        "aleph_hole_fill",
+        &Json::obj(vec![("code", Json::s(hole_src)), ("hole", Json::s("body")), ("expr", Json::s("x + 1"))]),
+    );
+    assert!(!hf_err && hf.contains("\"ok\":true"), "hf={}", hf);
+    let (bv, bv_err) = mcp::dispatch_tool("aleph_bundle", &Json::obj(vec![("bundle", Json::s(&bundle))]));
+    assert!(!bv_err && bv.starts_with("BUNDLE_VALID"), "bv={}", bv);
+}
+
 
 
 

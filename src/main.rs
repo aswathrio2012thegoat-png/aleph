@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 mod agent;
+mod ai_runtime;
 mod ast;
 mod codegen;
 mod domains;
@@ -88,6 +89,46 @@ fn main() {
         "mcp" => cmd_mcp(&args[2..]),
         "repl" => repl_lsp::run_repl(),
         "lsp" => repl_lsp::run_lsp_stdio(),
+        "fill" => require_file(&args, 2).and_then(|f| {
+            let hole = find_opt(&args, "--hole").ok_or("missing --hole <name>")?;
+            let expr = find_opt(&args, "--expr").ok_or("missing --expr <expr>")?;
+            let src = fs::read_to_string(&f).map_err(|e| format!("failed to read '{}': {}", f, e))?;
+            let out = ai_runtime::fill_hole_in_source(&src, &hole, &expr)?;
+            out_line(&out.stringify());
+            Ok(())
+        }),
+        "json-repair" => args.get(2).ok_or_else(|| "missing raw JSON string or file path".to_string()).and_then(|arg| {
+            let raw = if Path::new(arg).is_file() {
+                fs::read_to_string(arg).map_err(|e| format!("failed to read '{}': {}", arg, e))?
+            } else {
+                arg.clone()
+            };
+            let v = ai_runtime::json_repair(&raw)?;
+            out_line(&v.stringify());
+            Ok(())
+        }),
+        "ir-query" => require_file(&args, 2).and_then(|f| {
+            let op = args.get(3).ok_or("missing ir-query op (pure_fns, with_effect, deps, fold, match_arms)")?;
+            let src = fs::read_to_string(&f).map_err(|e| format!("failed to read '{}': {}", f, e))?;
+            let out = ai_runtime::ir_query(&src, op, args.get(4).map(String::as_str))?;
+            out_line(&out.stringify());
+            Ok(())
+        }),
+        "bundle" => require_file(&args, 2).and_then(|f| {
+            let src = fs::read_to_string(&f).map_err(|e| format!("failed to read '{}': {}", f, e))?;
+            let b = ai_runtime::emit_portable_bundle(&src)?.stringify();
+            if let Some(op) = find_opt(&args, "-o") {
+                write_file_ensuring_parent(&op, b.as_bytes())?;
+            } else {
+                out_line(&b);
+            }
+            Ok(())
+        }),
+        "bundle-verify" => require_file(&args, 2).and_then(|f| {
+            let raw = fs::read_to_string(&f).map_err(|e| format!("failed to read '{}': {}", f, e))?;
+            out_line(&ai_runtime::verify_portable_bundle(&raw)?);
+            Ok(())
+        }),
         "effects" => require_file(&args, 2).and_then(|f| {
             let pure_req = find_opt(&args, "--require-pure")
                 .map(|s| s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect::<Vec<_>>())
@@ -175,13 +216,18 @@ fn cmd_effects(path: &str, json_mode: bool, require_pure: &[String]) -> Result<(
 
 fn print_usage() {
     out_line(
-        "Aleph v0.7.0 — AI-Native Computational Language & Universal AI-Agent Plugin
+        "Aleph v0.8.0 — AI-Native Computational Language & Universal AI-Agent Plugin
 Usage:
-  aleph mcp     [--tools-json]           Start MCP stdio JSON-RPC 2.0 server (23 tools)
+  aleph mcp     [--tools-json]           Start MCP stdio JSON-RPC 2.0 server (27 tools)
   aleph repl                             Interactive REPL (decls, let bindings, :check, :infer)
   aleph lsp                              Start stdio LSP server (diagnostics, hover, symbols)
   aleph spec                             Print compact v0.8.0 Grammar & Capability Card
   aleph effects <file.al> [--json] [--require-pure fn1,fn2]  Static transitive effect analysis
+  aleph fill    <file.al> --hole <name> --expr <expr>        Fill hole, re-verify & emit cert
+  aleph json-repair <raw_or_file>        Repair malformed LLM JSON & validate RFC 8259
+  aleph ir-query <file.al> <op> [arg]    Query IR1 (pure_fns, with_effect, deps, fold, match_arms)
+  aleph bundle  <file.al> [-o out.json]  Emit self-verifying portable @ALEPH-BUNDLE-1
+  aleph bundle-verify <bundle.json>      Independently verify @ALEPH-BUNDLE-1 artifact
   aleph check   <file.al> [--json] [--allow-unproved]  Parallel type/unit/proof verification
   aleph prove   <file.al> [--json] [--allow-unproved]  Detailed formal proof obligations
   aleph emit    <c|rust|wasm|wat|python|ts> <file.al> [-o out]  Multi-target codegen
@@ -217,7 +263,7 @@ fn cmd_info() -> Result<(), String> {
     let mb_dec = bytes as f64 / 1_000_000.0;
     out_line(&format!("Aleph v{} (Math + Logic + Stdlib + Codegen + Certs + Sculta-Pipe CAD + MCP)", mcp::SERVER_VERSION));
     out_line(&format!("  Binary size   : {} bytes ({:.1} KiB / {:.3} MiB / {:.3} MB decimal) / 10.00 MB core target — zero external deps", bytes, kib, mib, mb_dec));
-    out_line("  MCP server    : `aleph mcp` (stdio JSON-RPC 2.0, 23 tools, 4 resources, 2 prompts)");
+    out_line("  MCP server    : `aleph mcp` (stdio JSON-RPC 2.0, 27 tools, 4 resources, 2 prompts)");
     out_line(&format!("  Math Engine   : {} modules (foundational, algebra, geometry, calculus, prob_stats, discrete_adv, applied)", math::engine_domains().len()));
     out_line(&format!("  Logic Engine  : {} modules (propositional/DPLL, fol/Horn/CSP/STLC, temporal_modal LTL/Kripke, DPLL(T) bridge)", logic::engine_domains().len()));
     out_line(&format!("  Stdlib kits   : {} domains (cbor, msgpack, proto, db, spatial, persistent, cache, ml, concurrency, net, fs, pkg)", stdlib::stdlib_domains().len()));
@@ -1014,7 +1060,7 @@ fn cmd_audit() -> Result<(), String> {
     out_line(&format!("  Binary size   : {} bytes ({:.2} KiB / {:.3} MiB / {:.3} MB decimal)", bytes, bytes as f64 / 1024.0, mib, mb_dec));
     out_line(&format!("  Core target   : {:.2} MB -> {} ({:.1}% of budget used)", target_mb, if mb_dec < target_mb { "PASS" } else { "OVER" }, 100.0 * mb_dec / target_mb));
     out_line("  Dependencies  : 0 external crates (pure Rust std)");
-    out_line("  MCP Plugin    : `aleph mcp` (JSON-RPC 2.0 stdio, 23 tools, 4 resources, 2 prompts)");
+    out_line("  MCP Plugin    : `aleph mcp` (JSON-RPC 2.0 stdio, 27 tools, 4 resources, 2 prompts)");
     out_line(&format!("  Math modules  : {}", math::engine_domains().len()));
     for (n, d) in math::engine_domains() {
         out_line(&format!("    - {:<13}: {}", n, d));
