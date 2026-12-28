@@ -37,6 +37,8 @@ mod tests_v07;
 mod tests_v08;
 #[cfg(test)]
 mod tests_phase9;
+#[cfg(test)]
+mod tests_cycle1;
 
 use ast::{DomainKind, Item};
 use printer::{estimate_tokens, format_program, pack_ai, unpack_ai};
