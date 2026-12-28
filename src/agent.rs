@@ -333,10 +333,14 @@ fn strip_main(src: &str) -> String {
 
 /// Sandboxed substring search across project `.al` / `.rs` / `.md` / `.json` files.
 pub fn project_search(query: &str, max_hits: usize) -> Result<Json, String> {
-    if query.is_empty() { return Err("search query must not be empty".into()); }
     let root_raw = env::var("ALEPH_FS_ROOT").ok().filter(|s| !s.trim().is_empty()).map(PathBuf::from)
         .unwrap_or(env::current_dir().map_err(|e| e.to_string())?);
-    let root = fs::canonicalize(&root_raw).map_err(|e| e.to_string())?;
+    project_search_in(&root_raw, query, max_hits)
+}
+
+pub(crate) fn project_search_in(root_raw: &std::path::Path, query: &str, max_hits: usize) -> Result<Json, String> {
+    if query.is_empty() { return Err("search query must not be empty".into()); }
+    let root = fs::canonicalize(root_raw).map_err(|e| e.to_string())?;
     let mut hits = Vec::new();
     let cap = max_hits.clamp(1, 200);
     fn walk(dir: &std::path::Path, root: &std::path::Path, q: &str, cap: usize, hits: &mut Vec<Json>) {
@@ -351,14 +355,22 @@ pub fn project_search(query: &str, max_hits: usize) -> Result<Json, String> {
             if name.starts_with('.') || name == "target" || name == "dist" || name == "__pycache__" {
                 continue;
             }
-            if p.is_dir() {
-                walk(&p, root, q, cap, hits);
-            } else if p.is_file() {
-                let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
+            let Ok(ft) = ent.file_type() else { continue };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                let Ok(dp) = fs::canonicalize(&p) else { continue };
+                if !dp.starts_with(root) { continue; }
+                walk(&dp, root, q, cap, hits);
+            } else if ft.is_file() {
+                let Ok(fp) = fs::canonicalize(&p) else { continue };
+                if !fp.starts_with(root) { continue; }
+                let ext = fp.extension().and_then(|s| s.to_str()).unwrap_or("");
                 if !matches!(ext, "al" | "alc" | "ir" | "rs" | "md" | "py" | "json" | "toml") { continue; }
-                let Ok(meta) = fs::metadata(&p) else { continue };
+                let Ok(meta) = fs::metadata(&fp) else { continue };
                 if meta.len() > 2 * 1024 * 1024 { continue; }
-                let Ok(text) = fs::read_to_string(&p) else { continue };
+                let Ok(text) = fs::read_to_string(&fp) else { continue };
                 let rel = p.strip_prefix(root).unwrap_or(&p).to_string_lossy().to_string();
                 for (ln, line) in text.lines().enumerate() {
                     if line.contains(q) {

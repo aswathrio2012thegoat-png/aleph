@@ -336,13 +336,43 @@ pub fn validate_schema(val: &Json, schema: &Json) -> Result<(), String> {
     validate_at(val, schema, "$", 0)
 }
 
+pub const JSON_SCHEMA_2020_12: &str = "https://json-schema.org/draft/2020-12/schema";
+
 fn validate_at(val: &Json, schema: &Json, path: &str, depth: usize) -> Result<(), String> {
     if depth > MAX_SCHEMA_DEPTH {
         return Err(format!("{}: schema validation depth exceeds {}", path, MAX_SCHEMA_DEPTH));
     }
-    if !matches!(schema, Json::Obj(_)) {
-        return Err(format!("{}: invalid schema (expected object)", path));
+    let schema_entries = match schema {
+        Json::Obj(es) => es,
+        _ => return Err(format!("{}: invalid schema (expected object)", path)),
+    };
+    for (k, v) in schema_entries {
+        match k.as_str() {
+            "$schema" => {
+                let uri = v.as_str().ok_or_else(|| format!("{}: schema '$schema' must be a string", path))?;
+                if uri != JSON_SCHEMA_2020_12 {
+                    return Err(format!(
+                        "{}: unsupported JSON Schema dialect '{}' (expected '{}' or omitted)",
+                        path, uri, JSON_SCHEMA_2020_12
+                    ));
+                }
+            }
+            "type" | "min" | "max" | "minimum" | "maximum" | "min_len" | "max_len"
+            | "minLength" | "maxLength" | "minItems" | "maxItems" | "items"
+            | "required" | "properties" | "additionalProperties" | "additional"
+            | "enum" | "const"
+            // Safe non-validating annotation keywords (2020-12)
+            | "$id" | "$comment" | "title" | "description" | "default"
+            | "examples" | "deprecated" | "readOnly" | "writeOnly" => {}
+            other => {
+                return Err(format!(
+                    "{}: unsupported JSON Schema keyword '{}' (rejected to prevent fail-open validation)",
+                    path, other
+                ));
+            }
+        }
     }
+
     if let Some(ty_v) = schema.get("type") {
         let ty = ty_v.as_str().ok_or_else(|| format!("{}: schema 'type' must be a string", path))?;
         let ok = match ty {
@@ -361,38 +391,76 @@ fn validate_at(val: &Json, schema: &Json, path: &str, depth: usize) -> Result<()
         }
     }
 
-    if let Some(min_v) = schema.get("min") {
-        let lo = min_v.as_f64().filter(|x| x.is_finite()).ok_or_else(|| format!("{}: schema 'min' must be a finite number", path))?;
-        if let Json::Num(n) = val {
-            if *n < lo {
-                return Err(format!("{}: value {} < min {}", path, n, lo));
+    if let Some(cv) = schema.get("const") {
+        if val != cv {
+            return Err(format!("{}: value {} does not equal const {}", path, val.stringify(), cv.stringify()));
+        }
+    }
+
+    if let Some(ev) = schema.get("enum") {
+        let arr = ev.as_arr().ok_or_else(|| format!("{}: schema 'enum' must be an array", path))?;
+        if !arr.iter().any(|cand| cand == val) {
+            return Err(format!("{}: value {} not in enum", path, val.stringify()));
+        }
+    }
+
+    for key in ["min", "minimum"] {
+        if let Some(min_v) = schema.get(key) {
+            let lo = min_v.as_f64().filter(|x| x.is_finite()).ok_or_else(|| format!("{}: schema '{}' must be a finite number", path, key))?;
+            if let Json::Num(n) = val {
+                if *n < lo {
+                    return Err(format!("{}: value {} < {} {}", path, n, key, lo));
+                }
             }
         }
     }
-    if let Some(max_v) = schema.get("max") {
-        let hi = max_v.as_f64().filter(|x| x.is_finite()).ok_or_else(|| format!("{}: schema 'max' must be a finite number", path))?;
-        if let Json::Num(n) = val {
-            if *n > hi {
-                return Err(format!("{}: value {} > max {}", path, n, hi));
+    for key in ["max", "maximum"] {
+        if let Some(max_v) = schema.get(key) {
+            let hi = max_v.as_f64().filter(|x| x.is_finite()).ok_or_else(|| format!("{}: schema '{}' must be a finite number", path, key))?;
+            if let Json::Num(n) = val {
+                if *n > hi {
+                    return Err(format!("{}: value {} > {} {}", path, n, key, hi));
+                }
             }
         }
     }
 
-    if let Some(minl_v) = schema.get("min_len") {
-        let lo = minl_v.as_f64().filter(|x| x.is_finite() && *x >= 0.0).ok_or_else(|| format!("{}: schema 'min_len' must be a non-negative number", path))?;
-        if let Json::Str(s) = val {
-            let len = s.chars().count() as f64;
-            if len < lo {
-                return Err(format!("{}: string length {} < min_len {}", path, len, lo));
+    for key in ["min_len", "minLength"] {
+        if let Some(minl_v) = schema.get(key) {
+            let lo = minl_v.as_f64().filter(|x| x.is_finite() && *x >= 0.0).ok_or_else(|| format!("{}: schema '{}' must be a non-negative number", path, key))?;
+            if let Json::Str(s) = val {
+                let len = s.chars().count() as f64;
+                if len < lo {
+                    return Err(format!("{}: string length {} < {} {}", path, len, key, lo));
+                }
             }
         }
     }
-    if let Some(maxl_v) = schema.get("max_len") {
-        let hi = maxl_v.as_f64().filter(|x| x.is_finite() && *x >= 0.0).ok_or_else(|| format!("{}: schema 'max_len' must be a non-negative number", path))?;
-        if let Json::Str(s) = val {
-            let len = s.chars().count() as f64;
-            if len > hi {
-                return Err(format!("{}: string length {} > max_len {}", path, len, hi));
+    for key in ["max_len", "maxLength"] {
+        if let Some(maxl_v) = schema.get(key) {
+            let hi = maxl_v.as_f64().filter(|x| x.is_finite() && *x >= 0.0).ok_or_else(|| format!("{}: schema '{}' must be a non-negative number", path, key))?;
+            if let Json::Str(s) = val {
+                let len = s.chars().count() as f64;
+                if len > hi {
+                    return Err(format!("{}: string length {} > {} {}", path, len, key, hi));
+                }
+            }
+        }
+    }
+
+    if let Some(min_i) = schema.get("minItems") {
+        let lo = min_i.as_f64().filter(|x| x.is_finite() && *x >= 0.0).ok_or_else(|| format!("{}: schema 'minItems' must be a non-negative number", path))?;
+        if let Json::Arr(xs) = val {
+            if (xs.len() as f64) < lo {
+                return Err(format!("{}: array length {} < minItems {}", path, xs.len(), lo));
+            }
+        }
+    }
+    if let Some(max_i) = schema.get("maxItems") {
+        let hi = max_i.as_f64().filter(|x| x.is_finite() && *x >= 0.0).ok_or_else(|| format!("{}: schema 'maxItems' must be a non-negative number", path))?;
+        if let Json::Arr(xs) = val {
+            if (xs.len() as f64) > hi {
+                return Err(format!("{}: array length {} > maxItems {}", path, xs.len(), hi));
             }
         }
     }

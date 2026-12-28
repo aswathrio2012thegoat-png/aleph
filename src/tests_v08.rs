@@ -498,7 +498,7 @@ fn list_f64(idx: int) -> float {
     let prog = parse(src).unwrap();
     let wasm = codegen::emit_wasm(&prog).unwrap();
     let wat = codegen::emit_wat(&prog).unwrap();
-    assert!(wat.contains("(memory (export \"memory\") 1)") && wat.contains("(global $heap (mut i32))"));
+    assert!(wat.contains("(memory (export \"memory\") 1 16)") && wat.contains("(global $heap (mut i32))") && wat.contains("(global $heap_base i32)"));
 
     let dir = std::env::temp_dir().join(format!("aleph_v08_wasm_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);

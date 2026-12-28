@@ -3,6 +3,7 @@
     "name": "aleph_check",
     "description": "Type-check, dimensional-unit-check, and formally verify ALEPH source code using the built-in sound parallel hyper-math prover. Returns error if any diagnostic, refutation, or unproved obligation exists.",
     "input_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
       "properties": {
         "code": {
@@ -16,13 +17,15 @@
       },
       "required": [
         "code"
-      ]
+      ],
+      "additionalProperties": false
     }
   },
   {
     "name": "aleph_prove",
     "description": "Return detailed formal proof certificates (PROVED, REFUTED with counterexample, or UNPROVED) for ALEPH code.",
     "input_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
       "properties": {
         "code": {
@@ -36,13 +39,15 @@
       },
       "required": [
         "code"
-      ]
+      ],
+      "additionalProperties": false
     }
   },
   {
     "name": "aleph_emit",
     "description": "Lower verified ALEPH source to production targets: c (C11 checked int64_t), rust (Rust 2021 checked i64), wasm (WebAssembly 1.0 binary base64), wat, python (Python 3.12), or ts (TypeScript).",
     "input_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
       "properties": {
         "target": {
@@ -57,13 +62,15 @@
       "required": [
         "target",
         "code"
-      ]
+      ],
+      "additionalProperties": false
     }
   },
   {
     "name": "aleph_infer",
     "description": "Automatically infer and soundly verify missing postconditions and inductive loop invariants for ALEPH functions.",
     "input_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
       "properties": {
         "code": {
@@ -73,13 +80,15 @@
       },
       "required": [
         "code"
-      ]
+      ],
+      "additionalProperties": false
     }
   },
   {
     "name": "aleph_cert",
     "description": "Emit a tamper-evident @ALEPH-CERT-1 SHA-256-chained proof certificate JSON for ALEPH code, or verify an existing certificate when `cert` is passed.",
     "input_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
       "properties": {
         "code": {
@@ -91,13 +100,15 @@
           "description": "Optional: existing @ALEPH-CERT-1 JSON string to independently verify instead of generating."
         }
       },
-      "required": []
+      "required": [],
+      "additionalProperties": false
     }
   },
   {
     "name": "aleph_refine",
     "description": "Run the one-shot agent refinement loop: parse -> parallel prove -> infer contracts -> distill -> pack @ALC1 -> emit @ALEPH-CERT-1 digest JSON.",
     "input_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
       "properties": {
         "code": {
@@ -107,13 +118,15 @@
       },
       "required": [
         "code"
-      ]
+      ],
+      "additionalProperties": false
     }
   },
   {
     "name": "aleph_fuzz",
     "description": "Run deterministic refinement-aware property-based fuzz testing against ALEPH functions on the bytecode VM.",
     "input_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
       "properties": {
         "code": {
@@ -131,13 +144,15 @@
       },
       "required": [
         "code"
-      ]
+      ],
+      "additionalProperties": false
     }
   },
   {
     "name": "aleph_search",
     "description": "Search files inside the sandboxed project root (ALEPH_FS_ROOT or cwd) for a substring query.",
     "input_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
       "properties": {
         "query": {
@@ -151,13 +166,15 @@
       },
       "required": [
         "query"
-      ]
+      ],
+      "additionalProperties": false
     }
   },
   {
     "name": "aleph_stdlib",
     "description": "Invoke ALEPH v0.7.0 pure-Rust standard library helpers (list, cbor_hex, msgpack_hex, ws_accept, digest, relu, sigmoid, gelu, softmax).",
     "input_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
       "properties": {
         "op": {
@@ -174,13 +191,15 @@
       },
       "required": [
         "op"
-      ]
+      ],
+      "additionalProperties": false
     }
   },
   {
     "name": "aleph_run",
     "description": "Verify and execute ALEPH code on the built-in flat-arena bytecode VM (exact checked i64 + BigInt, native Math/Logic/ML builtins). Refuses execution if proofs are refuted or unit/type errors exist.",
     "input_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
       "properties": {
         "code": {
@@ -190,13 +209,15 @@
       },
       "required": [
         "code"
-      ]
+      ],
+      "additionalProperties": false
     }
   },
   {
     "name": "aleph_distill",
     "description": "Run sound semantic necessity analysis (PDG backward slicing, prover branch/guard subsumption, mutation-safe copy prop, CSE) and return minimal distilled ALEPH code with savings stats.",
     "input_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
       "properties": {
         "code": {
@@ -206,13 +227,15 @@
       },
       "required": [
         "code"
-      ]
+      ],
+      "additionalProperties": false
     }
   },
   {
     "name": "aleph_ir",
     "description": "Lower ALEPH source to Universal Shared IR (IR1), fold constants/ground math, detect recursive SCCs & topological order, check precondition SAT, and verify round-trip fidelity.",
     "input_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
       "properties": {
         "code": {
@@ -222,13 +245,15 @@
       },
       "required": [
         "code"
-      ]
+      ],
+      "additionalProperties": false
     }
   },
   {
     "name": "aleph_pack",
     "description": "Compress ALEPH (.al) source into AST-lossless compact AI wire format (@ALC1; comments dropped).",
     "input_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
       "properties": {
         "code": {
@@ -238,13 +263,15 @@
       },
       "required": [
         "code"
-      ]
+      ],
+      "additionalProperties": false
     }
   },
   {
     "name": "aleph_unpack",
     "description": "Decode @ALC1 wire format back into canonically formatted human ALEPH (.al) code.",
     "input_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
       "properties": {
         "packed": {
@@ -254,13 +281,15 @@
       },
       "required": [
         "packed"
-      ]
+      ],
+      "additionalProperties": false
     }
   },
   {
     "name": "aleph_math",
     "description": "Invoke ALEPH's pure-Rust Mathematics Engine directly (ops: prime, factor, gcd, lcm, modpow, totient, fib, ncr, npr, catalan, det2, normal_cdf, entropy, fft, sha256, mandelbrot, list).",
     "input_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
       "properties": {
         "op": {
@@ -277,13 +306,15 @@
       },
       "required": [
         "op"
-      ]
+      ],
+      "additionalProperties": false
     }
   },
   {
     "name": "aleph_logic",
     "description": "Invoke ALEPH's pure-Rust Logic Engine directly (ops: sat, taut, unsat, models, cnf, list) using Tseitin CNF + DPLL SAT.",
     "input_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
       "properties": {
         "op": {
@@ -297,13 +328,15 @@
       },
       "required": [
         "op"
-      ]
+      ],
+      "additionalProperties": false
     }
   },
   {
     "name": "aleph_cad_inspect",
     "description": "Inspect Sculta-Pipe 3D CAD mesh blocks in ALEPH code for watertightness (WT), directed half-edge winding consistency (FLIP), non-manifold edges (NM), boundary edges (B), Euler characteristic, genus, volume, overhang %, and 256x256 bed fit.",
     "input_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
       "properties": {
         "code": {
@@ -313,13 +346,15 @@
       },
       "required": [
         "code"
-      ]
+      ],
+      "additionalProperties": false
     }
   },
   {
     "name": "aleph_build",
     "description": "Compile ALEPH domain blocks (app/web HTML, game Canvas HTML, Sculta-Pipe CAD .obj/.stl/.3mf/.step/.svg, video .gif/.wav) into a sandboxed directory inside ALEPH_BUILD_ROOT (default: cwd).",
     "input_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
       "properties": {
         "code": {
@@ -338,22 +373,26 @@
       "required": [
         "code",
         "out_dir"
-      ]
+      ],
+      "additionalProperties": false
     }
   },
   {
     "name": "aleph_audit",
     "description": "Report ALEPH binary size vs the 10 MB core target, zero-dependency status, and implemented Math/Logic/Stdlib/Codegen/IR/Domain modules.",
     "input_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
       "properties": {},
-      "required": []
+      "required": [],
+      "additionalProperties": false
     }
   },
   {
     "name": "aleph_effects",
     "description": "Infer static transitive effects (pure, io, fs, net, conc, mut, hole) for every function and optionally enforce purity via require_pure (emits E218 on violations).",
     "input_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
       "properties": {
         "code": {
@@ -370,13 +409,15 @@
       },
       "required": [
         "code"
-      ]
+      ],
+      "additionalProperties": false
     }
   },
   {
     "name": "aleph_repl_eval",
     "description": "Evaluate a sequence of ALEPH REPL lines (decls, let bindings, expressions, :check, :infer) in an isolated session.",
     "input_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
       "properties": {
         "lines": {
@@ -389,13 +430,15 @@
       },
       "required": [
         "lines"
-      ]
+      ],
+      "additionalProperties": false
     }
   },
   {
     "name": "aleph_lsp_hover",
     "description": "Return Markdown hover information (signature, inferred static effects, pre/post & inferred contracts, struct fields, enum variants) at 0-based (line, col).",
     "input_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
       "properties": {
         "code": {
@@ -415,22 +458,26 @@
         "code",
         "line",
         "col"
-      ]
+      ],
+      "additionalProperties": false
     }
   },
   {
     "name": "aleph_grammar",
     "description": "Return the compact ALEPH v0.8.0 Grammar & Capability Card sized to fit cleanly in an AI agent context window.",
     "input_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
       "properties": {},
-      "required": []
+      "required": [],
+      "additionalProperties": false
     }
   },
   {
     "name": "aleph_hole_fill",
     "description": "Fill a named hole(\"name\") expression in ALEPH source, re-parse, re-verify with parallel prover + effects, and return updated code + remaining holes + cert digest.",
     "input_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
       "properties": {
         "code": {
@@ -450,13 +497,15 @@
         "code",
         "hole",
         "expr"
-      ]
+      ],
+      "additionalProperties": false
     }
   },
   {
     "name": "aleph_json_repair",
     "description": "Repair common malformed LLM JSON (markdown fences, // comments, single/smart quotes, bare keys, trailing commas, unclosed braces) and strictly validate per RFC 8259.",
     "input_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
       "properties": {
         "raw": {
@@ -466,13 +515,15 @@
       },
       "required": [
         "raw"
-      ]
+      ],
+      "additionalProperties": false
     }
   },
   {
     "name": "aleph_ir_query",
     "description": "Query or fold ALEPH's effect-aware IR1 (ops: 'pure_fns', 'with_effect', 'deps', 'fold', 'match_arms').",
     "input_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
       "properties": {
         "code": {
@@ -491,13 +542,15 @@
       "required": [
         "code",
         "op"
-      ]
+      ],
+      "additionalProperties": false
     }
   },
   {
     "name": "aleph_bundle",
     "description": "Emit a self-verifying portable @ALEPH-BUNDLE-1 (source + @ALC1 + @IR1 + effects + @ALEPH-CERT-1), or verify an existing bundle when 'bundle' is supplied.",
     "input_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
       "properties": {
         "code": {
@@ -509,7 +562,8 @@
           "description": "Optional @ALEPH-BUNDLE-1 JSON string to independently verify."
         }
       },
-      "required": []
+      "required": [],
+      "additionalProperties": false
     }
   }
 ]

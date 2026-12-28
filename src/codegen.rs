@@ -1498,10 +1498,57 @@ impl WasmMemState {
     }
 }
 
+const MAX_WASM_PAGES: u64 = 16; // 1 MiB deterministic linear-memory ceiling
+const MAX_WASM_LIST_ELEMS: usize = 4096;
+const MAX_WASM_LIST_IDX: i64 = (MAX_WASM_PAGES as i64) * 65536 / 8;
+
+/// Emit trap guard: `p < i64($heap_base) || p >= i64($heap) || (p & 7) != 0 => unreachable`.
+/// Ensures null pointers, string fat pointers, unaligned offsets, and unallocated addresses trap deterministically.
+fn wasm_emit_ptr_guard(p_loc: u32, out: &mut Vec<u8>) {
+    // p < i64($heap_base)
+    out.push(0x20); leb_u(p_loc as u64, out);
+    out.push(0x23); out.push(0x01); // global.get $heap_base (i32)
+    out.push(0xAD); // i64.extend_i32_u
+    out.push(0x53); // i64.lt_s
+    // p >= i64($heap)
+    out.push(0x20); leb_u(p_loc as u64, out);
+    out.push(0x23); out.push(0x00); // global.get $heap (i32)
+    out.push(0xAD); // i64.extend_i32_u
+    out.push(0x59); // i64.ge_s
+    out.push(0x72); // i32.or
+    // (p & 7) != 0
+    out.push(0x20); leb_u(p_loc as u64, out);
+    out.push(0x42); leb_i64(7, out);
+    out.push(0x83); // i64.and
+    out.push(0x42); leb_i64(0, out);
+    out.push(0x52); // i64.ne
+    out.push(0x72); // i32.or
+    out.push(0x04); out.push(0x40); // if void
+    out.push(0x00); // unreachable
+    out.push(0x0B); // end
+}
+
+fn wasm_compute_pages(str_blob_len: usize) -> Result<(u64, u64), String> {
+    let heap_start = (((str_blob_len as u64).saturating_add(7)) & !7).max(8);
+    let min_pages = ((heap_start + 65535) / 65536).max(1);
+    if min_pages > MAX_WASM_PAGES {
+        return Err(format!(
+            "WASM static data section ({} bytes) exceeds {} page (1 MiB) cap",
+            str_blob_len, MAX_WASM_PAGES
+        ));
+    }
+    Ok((heap_start, min_pages))
+}
+
 /// Emit a real WebAssembly 1.0 binary module (`.wasm`) with linear memory (`memory` export),
-/// bump allocator (`$heap`), interned data-section strings (`(ptr<<32)|len` fat pointers),
-/// heap-allocated `list` literals with bounds-checked indexing, `len()`, and `i64`/`f64` control flow.
+/// bounds-checked bump allocator (`$heap`) + immutable `$heap_base`, interned data-section strings
+/// (`(ptr<<32)|len` fat pointers), heap-allocated `list` literals with pointer/bounds traps, `len()`,
+/// and `i64`/`f64` control flow.
 pub fn emit_wasm(prog: &Program) -> Result<Vec<u8>, String> {
+    Ok(emit_wasm_with_pages(prog)?.0)
+}
+
+fn emit_wasm_with_pages(prog: &Program) -> Result<(Vec<u8>, u64), String> {
     let fns: Vec<&FnDecl> = prog.items.iter().filter_map(|i| match i { Item::Fn(f) => Some(f), _ => None }).collect();
     if fns.is_empty() {
         return Err("no functions to emit to WebAssembly".into());
@@ -1536,9 +1583,6 @@ pub fn emit_wasm(prog: &Program) -> Result<Vec<u8>, String> {
     let mut sec_fn = Vec::new();
     leb_u(fns.len() as u64, &mut sec_fn);
     for i in 0..fns.len() { leb_u(i as u64, &mut sec_fn); }
-
-    // Memory section (id = 5): 1 page (64 KiB)
-    let sec_mem = vec![0x01, 0x00, 0x01];
 
     // Export section (id = 7): all functions + "memory"
     let mut sec_exp = Vec::new();
@@ -1593,10 +1637,21 @@ pub fn emit_wasm(prog: &Program) -> Result<Vec<u8>, String> {
         sec_code.extend_from_slice(&func_vec);
     }
 
-    // Global section (id = 6): mutable i32 $heap initialized 8-byte-aligned after string table
-    let heap_start = (((mem.str_blob.len() + 7) & !7).max(8)) as i64;
-    let mut sec_global = vec![0x01, 0x7F, 0x01, 0x41];
-    leb_i64(heap_start, &mut sec_global);
+    // Memory section (id = 5): sized to fit interned string table (1..=16 pages)
+    let (heap_start, min_pages) = wasm_compute_pages(mem.str_blob.len())?;
+    let mut sec_mem = vec![0x01, 0x01]; // 1 memory with min+max limits
+    leb_u(min_pages, &mut sec_mem);
+    leb_u(MAX_WASM_PAGES, &mut sec_mem);
+
+    // Global section (id = 6):
+    //   global 0: mutable i32 $heap initialized 8-byte-aligned after string table
+    //   global 1: immutable i32 $heap_base (same start, used by pointer trap guards)
+    let mut sec_global = vec![0x02];
+    sec_global.extend_from_slice(&[0x7F, 0x01, 0x41]);
+    leb_i64(heap_start as i64, &mut sec_global);
+    sec_global.push(0x0B);
+    sec_global.extend_from_slice(&[0x7F, 0x00, 0x41]);
+    leb_i64(heap_start as i64, &mut sec_global);
     sec_global.push(0x0B);
 
     let mut wasm = vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
@@ -1614,7 +1669,7 @@ pub fn emit_wasm(prog: &Program) -> Result<Vec<u8>, String> {
         sec_data.extend_from_slice(&mem.str_blob);
         wasm_section(11, &sec_data, &mut wasm);
     }
-    Ok(wasm)
+    Ok((wasm, min_pages))
 }
 
 fn wasm_alloc_local(name: &str, ty: WTy, num_params: u32, locals: &mut HashMap<String, (u32, WTy)>, extra: &mut Vec<WTy>) -> u32 {
@@ -1709,15 +1764,42 @@ fn wasm_emit_expr(
             leb_i64(fat, out);
         }
         ExprKind::List(es) => {
+            if es.len() > MAX_WASM_LIST_ELEMS {
+                return Err(format!(
+                    "WASM list literal length {} exceeds cap {}",
+                    es.len(), MAX_WASM_LIST_ELEMS
+                ));
+            }
             let ptr_i64 = wasm_alloc_tmp(WTy::I64, num_params, locals, extra);
             let n = es.len();
+            let alloc_bytes = ((1 + n) * 8) as i64;
+            // old_heap -> ptr_i64
             out.push(0x23); out.push(0x00); // global.get $heap (i32)
             out.push(0xAD); // i64.extend_i32_u
             out.push(0x21); leb_u(ptr_i64 as u64, out);
+            // Trap if new_heap wraps u32 OR exceeds memory.size * 65536
             out.push(0x23); out.push(0x00);
-            out.push(0x41); leb_i64(((1 + n) * 8) as i64, out);
+            out.push(0x41); leb_i64(alloc_bytes, out);
+            out.push(0x6A); // i32.add (new_heap)
+            out.push(0x23); out.push(0x00); // old_heap
+            out.push(0x49); // i32.lt_u (wraparound!)
+            out.push(0x23); out.push(0x00);
+            out.push(0x41); leb_i64(alloc_bytes, out);
+            out.push(0x6A); // i32.add (new_heap)
+            out.push(0x3F); out.push(0x00); // memory.size 0 (pages)
+            out.push(0x41); out.push(0x10); // i32.const 16
+            out.push(0x74); // i32.shl (bytes)
+            out.push(0x4B); // i32.gt_u (exhaustion!)
+            out.push(0x72); // i32.or
+            out.push(0x04); out.push(0x40);
+            out.push(0x00); // unreachable
+            out.push(0x0B);
+            // Advance $heap safely
+            out.push(0x23); out.push(0x00);
+            out.push(0x41); leb_i64(alloc_bytes, out);
             out.push(0x6A); // i32.add
             out.push(0x24); out.push(0x00); // global.set $heap
+            // Store length header & elements
             out.push(0x20); leb_u(ptr_i64 as u64, out);
             out.push(0xA7);
             out.push(0x42); leb_i64(n as i64, out);
@@ -1735,9 +1817,10 @@ fn wasm_emit_expr(
             let i_loc = wasm_alloc_tmp(WTy::I64, num_params, locals, extra);
             wasm_emit_expr(target, WTy::I64, num_params, locals, extra, fn_idx, fn_sigs, mem, out)?;
             out.push(0x21); leb_u(p_loc as u64, out);
+            wasm_emit_ptr_guard(p_loc, out);
             wasm_emit_expr(index, WTy::I64, num_params, locals, extra, fn_idx, fn_sigs, mem, out)?;
             out.push(0x21); leb_u(i_loc as u64, out);
-            // Bounds check -> trap if idx < 0 || idx >= len
+            // Bounds check -> trap if idx < 0 || idx >= len || idx >= MAX_WASM_LIST_IDX
             out.push(0x20); leb_u(i_loc as u64, out);
             out.push(0x42); leb_i64(0, out);
             out.push(0x53); // i64.lt_s
@@ -1745,6 +1828,10 @@ fn wasm_emit_expr(
             out.push(0x20); leb_u(p_loc as u64, out);
             out.push(0xA7);
             out.push(0x29); out.push(0x03); out.push(0x00); // i64.load len
+            out.push(0x59); // i64.ge_s
+            out.push(0x72); // i32.or
+            out.push(0x20); leb_u(i_loc as u64, out);
+            out.push(0x42); leb_i64(MAX_WASM_LIST_IDX, out);
             out.push(0x59); // i64.ge_s
             out.push(0x72); // i32.or
             out.push(0x04); out.push(0x40);
@@ -1825,11 +1912,16 @@ fn wasm_emit_expr(
         ExprKind::NamedCall { name, args } => {
             if name == "len" && args.len() == 1 {
                 let is_s = wasm_is_str(&args[0].value, mem);
-                wasm_emit_expr(&args[0].value, WTy::I64, num_params, locals, extra, fn_idx, fn_sigs, mem, out)?;
                 if is_s {
+                    wasm_emit_expr(&args[0].value, WTy::I64, num_params, locals, extra, fn_idx, fn_sigs, mem, out)?;
                     out.push(0x42); leb_i64(0xFFFF_FFFF, out);
                     out.push(0x83);
                 } else {
+                    let p_loc = wasm_alloc_tmp(WTy::I64, num_params, locals, extra);
+                    wasm_emit_expr(&args[0].value, WTy::I64, num_params, locals, extra, fn_idx, fn_sigs, mem, out)?;
+                    out.push(0x21); leb_u(p_loc as u64, out);
+                    wasm_emit_ptr_guard(p_loc, out);
+                    out.push(0x20); leb_u(p_loc as u64, out);
                     out.push(0xA7);
                     out.push(0x29); out.push(0x03); out.push(0x00);
                 }
@@ -1850,6 +1942,9 @@ fn wasm_emit_expr(
             }
             let &fid = fn_idx.get(name).ok_or_else(|| format!("unknown fn '{}' in WASM emitter", name))?;
             let (ps, rty) = &fn_sigs[fid as usize];
+            if args.len() != ps.len() {
+                return Err(format!("WASM call arity mismatch for '{}': expected {}, got {}", name, ps.len(), args.len()));
+            }
             for (a, pty) in args.iter().zip(ps.iter()) {
                 wasm_emit_expr(&a.value, *pty, num_params, locals, extra, fn_idx, fn_sigs, mem, out)?;
             }
@@ -1918,9 +2013,10 @@ fn wasm_emit_block(
             Stmt::Assign { name, value, index: Some(index), field: None, .. } => {
                 let &(p_idx, _) = locals.get(name).ok_or_else(|| format!("undefined local '{}'", name))?;
                 let i_loc = wasm_alloc_tmp(WTy::I64, num_params, locals, extra);
+                wasm_emit_ptr_guard(p_idx, out);
                 wasm_emit_expr(index, WTy::I64, num_params, locals, extra, fn_idx, fn_sigs, mem, out)?;
                 out.push(0x21); leb_u(i_loc as u64, out);
-                // Bounds check -> trap if idx < 0 || idx >= len
+                // Bounds check -> trap if idx < 0 || idx >= len || idx >= MAX_WASM_LIST_IDX
                 out.push(0x20); leb_u(i_loc as u64, out);
                 out.push(0x42); leb_i64(0, out);
                 out.push(0x53); // i64.lt_s
@@ -1928,6 +2024,10 @@ fn wasm_emit_block(
                 out.push(0x20); leb_u(p_idx as u64, out);
                 out.push(0xA7);
                 out.push(0x29); out.push(0x03); out.push(0x00); // i64.load len
+                out.push(0x59); // i64.ge_s
+                out.push(0x72); // i32.or
+                out.push(0x20); leb_u(i_loc as u64, out);
+                out.push(0x42); leb_i64(MAX_WASM_LIST_IDX, out);
                 out.push(0x59); // i64.ge_s
                 out.push(0x72); // i32.or
                 out.push(0x04); out.push(0x40);
@@ -2000,7 +2100,7 @@ fn wasm_emit_block(
                     out.push(0x1A);
                 }
             }
-            Stmt::Out { .. } | Stmt::Assert { .. } => { /* ignored in pure WASM module */ }
+            Stmt::Out { .. } | Stmt::Assert { .. } => { /* documented no-op in pure WASM 1.0 subset */ }
             other => return Err(format!("unsupported statement in WASM emitter: {:?}", other)),
         }
     }
@@ -2018,10 +2118,10 @@ fn wasm_emit_block(
 
 /// Emit human-readable WebAssembly Text (`.wat`) listing memory, globals, signatures, and binary size.
 pub fn emit_wat(prog: &Program) -> Result<String, String> {
-    let wasm = emit_wasm(prog)?;
+    let (wasm, min_pages) = emit_wasm_with_pages(prog)?;
     let mut out = format!(
-        ";; Generated by ALEPH v0.8.0 WAT/WASM Backend ({} bytes binary)\n(module\n  (memory (export \"memory\") 1)\n  (global $heap (mut i32))\n",
-        wasm.len()
+        ";; Generated by ALEPH v0.8.0 WAT/WASM 1.0 Backend ({} bytes binary, max {} pages = 1 MiB)\n(module\n  (memory (export \"memory\") {} {})\n  (global $heap (mut i32))\n  (global $heap_base i32)\n",
+        wasm.len(), MAX_WASM_PAGES, min_pages, MAX_WASM_PAGES
     );
     for it in &prog.items {
         if let Item::Fn(f) = it {
