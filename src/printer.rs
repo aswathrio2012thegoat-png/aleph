@@ -1068,3 +1068,10 @@ fn escape_str(s: &str) -> String {
     }
     r
 }
+
+/// Format a `TypeExpr` into a standalone string (breaks `agent -> repl_lsp` cycle).
+pub fn format_type_str(t: &TypeExpr) -> String {
+    let mut s = String::new();
+    format_type(t, &mut s);
+    s
+}

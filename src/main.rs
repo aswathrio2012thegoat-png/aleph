@@ -21,6 +21,8 @@ mod repl_lsp;
 mod span;
 mod stdlib;
 mod sym;
+mod tool_registry;
+mod trust;
 mod types;
 mod units;
 mod vm;
@@ -39,6 +41,8 @@ mod tests_v08;
 mod tests_phase9;
 #[cfg(test)]
 mod tests_phase10;
+#[cfg(test)]
+mod tests_v09;
 
 use ast::{DomainKind, Item};
 use printer::{estimate_tokens, format_program, pack_ai, unpack_ai};
@@ -145,6 +149,18 @@ fn main() {
         "infer" => require_file(&args, 2).and_then(|f| cmd_infer(&f, json_mode)),
         "cert" => require_file(&args, 2).and_then(|f| cmd_cert(&f, find_opt(&args, "-o").as_deref())),
         "cert-verify" => require_file(&args, 2).and_then(|cf| cmd_cert_verify(&cf, args.get(3).map(|s| s.as_str()))),
+        "cert2" => require_file(&args, 2).and_then(|f| {
+            let out = find_opt(&args, "-o");
+            let kid = find_opt(&args, "--key-id");
+            let kenv = find_opt(&args, "--key-env");
+            cmd_cert2(&f, out.as_deref(), kid.as_deref(), kenv.as_deref(), allow_unproved)
+        }),
+        "cert2-verify" => require_file(&args, 2).and_then(|cf| {
+            let src = args.get(3).filter(|s| !s.starts_with("--")).map(|s| s.as_str());
+            let kid = find_opt(&args, "--key-id");
+            let kenv = find_opt(&args, "--key-env");
+            cmd_cert2_verify(&cf, src, kid.as_deref(), kenv.as_deref())
+        }),
         "refine" => require_file(&args, 2).and_then(|f| cmd_refine(&f)),
         "fuzz" => cmd_fuzz(&args[2..]),
         "search" => args.get(2).ok_or_else(|| "missing search query".to_string()).and_then(|q| cmd_search(q)),
@@ -484,6 +500,63 @@ fn cmd_cert_verify(cert_path: &str, src_path: Option<&str>) -> Result<(), String
     };
     let msg = prover_ext::verify_proof_certificate(&cert_json, src_opt.as_deref())?;
     out_line(&msg);
+    Ok(())
+}
+
+fn cmd_cert2(
+    path: &str,
+    out_opt: Option<&str>,
+    key_id: Option<&str>,
+    key_env: Option<&str>,
+    allow_unproved: bool,
+) -> Result<(), String> {
+    let src = fs::read_to_string(path).map_err(|e| format!("failed to read '{}': {}", path, e))?;
+    let opts = trust::Cert2Options {
+        allow_unproved,
+        ..trust::Cert2Options::default()
+    };
+    let signer = match (key_id, key_env) {
+        (Some(kid), Some(env_name)) => {
+            let secret = env::var(env_name)
+                .map_err(|_| format!("environment variable '{}' for CERT-2 signing key is not set", env_name))?;
+            Some(trust::HmacKey { key_id: kid.to_string(), secret: secret.into_bytes() })
+        }
+        (None, None) => None,
+        _ => return Err("cert2 requires both --key-id and --key-env when signing".into()),
+    };
+    let cert = trust::emit_cert2(&src, &opts, signer.as_ref())?.stringify();
+    if let Some(op) = out_opt {
+        write_file_ensuring_parent(op, cert.as_bytes())?;
+        out_line(&format!("Wrote @ALEPH-CERT-2 proof certificate ({} bytes) -> {}", cert.len(), op));
+    } else {
+        out_line(&cert);
+    }
+    Ok(())
+}
+
+fn cmd_cert2_verify(
+    cert_path: &str,
+    src_path: Option<&str>,
+    key_id: Option<&str>,
+    key_env: Option<&str>,
+) -> Result<(), String> {
+    let cert_json = fs::read_to_string(cert_path).map_err(|e| format!("failed to read '{}': {}", cert_path, e))?;
+    let src_opt = match src_path {
+        Some(p) => Some(fs::read_to_string(p).map_err(|e| format!("failed to read '{}': {}", p, e))?),
+        None => None,
+    };
+    let mut ring = std::collections::BTreeMap::new();
+    match (key_id, key_env) {
+        (Some(kid), Some(env_name)) => {
+            let secret = env::var(env_name)
+                .map_err(|_| format!("environment variable '{}' for CERT-2 trusted key is not set", env_name))?;
+            ring.insert(kid.to_string(), secret.into_bytes());
+        }
+        (None, None) => {}
+        _ => return Err("cert2-verify requires both --key-id and --key-env when specifying a trusted key".into()),
+    }
+    let res = trust::verify_cert2(&cert_json, src_opt.as_deref(), &ring)?;
+    out_line(&res.summary);
     Ok(())
 }
 

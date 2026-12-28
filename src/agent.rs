@@ -92,7 +92,7 @@ pub fn find_holes(prog: &Program) -> Vec<Json> {
     let mut out = Vec::new();
     for it in &prog.items {
         if let Item::Fn(f) = it {
-            let ret_ctx = f.ret.as_ref().map(|r| crate::repl_lsp::format_type_public(r)).unwrap_or_else(|| "()".into());
+            let ret_ctx = f.ret.as_ref().map(|r| crate::printer::format_type_str(r)).unwrap_or_else(|| "()".into());
             scan_block_holes(&f.name, &ret_ctx, &f.body, &mut out);
         }
     }

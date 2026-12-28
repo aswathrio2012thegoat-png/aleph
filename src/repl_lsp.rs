@@ -5,7 +5,6 @@
 
 use crate::ast::*;
 use crate::json::{parse_json, Json};
-use crate::mcp;
 use crate::parser::parse;
 use crate::printer::format_expr_str;
 use crate::prover::ProofStatus;
@@ -271,7 +270,7 @@ pub fn run_repl() -> Result<(), String> {
     let interactive = stdin.is_terminal();
     let mut state = ReplState::new();
     if interactive {
-        let _ = writeln!(stdout.lock(), "ALEPH v{} REPL — type :help for commands, :quit to exit", mcp::SERVER_VERSION);
+        let _ = writeln!(stdout.lock(), "ALEPH v{} REPL — type :help for commands, :quit to exit", env!("CARGO_PKG_VERSION"));
     }
     let mut line = String::new();
     loop {
@@ -598,7 +597,7 @@ pub fn handle_lsp_message(state: &mut LspState, msg: &Json) -> Vec<Json> {
                 ("capabilities", caps),
                 (
                     "serverInfo",
-                    Json::obj(vec![("name", Json::s("aleph-lsp")), ("version", Json::s(mcp::SERVER_VERSION))]),
+                    Json::obj(vec![("name", Json::s("aleph-lsp")), ("version", Json::s(env!("CARGO_PKG_VERSION")))]),
                 ),
             ]);
             id.map(|i| vec![jsonrpc_result(i, res)]).unwrap_or_default()

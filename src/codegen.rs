@@ -1859,8 +1859,16 @@ fn wasm_emit_expr(
                 wasm_emit_expr(expr, WTy::F64, num_params, locals, extra, fn_idx, fn_sigs, mem, out)?;
                 out.push(0x9A);
             } else {
-                out.push(0x42); leb_i64(0, out);
+                let b_loc = wasm_alloc_tmp(WTy::I64, num_params, locals, extra);
                 wasm_emit_expr(expr, WTy::I64, num_params, locals, extra, fn_idx, fn_sigs, mem, out)?;
+                out.push(0x21); leb_u(b_loc as u64, out);
+                // Trap on -i64::MIN overflow
+                out.push(0x20); leb_u(b_loc as u64, out);
+                out.push(0x42); leb_i64(i64::MIN, out);
+                out.push(0x51); // i64.eq
+                out.push(0x04); out.push(0x40); out.push(0x00); out.push(0x0B);
+                out.push(0x42); leb_i64(0, out);
+                out.push(0x20); leb_u(b_loc as u64, out);
                 out.push(0x7D);
             }
         }
@@ -1881,14 +1889,107 @@ fn wasm_emit_expr(
                 out.push(if *op == BinOp::And { 0x83 } else { 0x84 });
                 return Ok(());
             }
+            if op_ty == WTy::I64 && matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Mod) {
+                let a_loc = wasm_alloc_tmp(WTy::I64, num_params, locals, extra);
+                let b_loc = wasm_alloc_tmp(WTy::I64, num_params, locals, extra);
+                let r_loc = wasm_alloc_tmp(WTy::I64, num_params, locals, extra);
+                wasm_emit_expr(lhs, WTy::I64, num_params, locals, extra, fn_idx, fn_sigs, mem, out)?;
+                out.push(0x21); leb_u(a_loc as u64, out);
+                wasm_emit_expr(rhs, WTy::I64, num_params, locals, extra, fn_idx, fn_sigs, mem, out)?;
+                out.push(0x21); leb_u(b_loc as u64, out);
+                match op {
+                    BinOp::Add => {
+                        out.push(0x20); leb_u(a_loc as u64, out);
+                        out.push(0x20); leb_u(b_loc as u64, out);
+                        out.push(0x7C); // i64.add
+                        out.push(0x21); leb_u(r_loc as u64, out);
+                        // ((a ^ b) >= 0) && ((a ^ r) < 0) => trap
+                        out.push(0x20); leb_u(a_loc as u64, out);
+                        out.push(0x20); leb_u(b_loc as u64, out);
+                        out.push(0x85); // i64.xor
+                        out.push(0x42); leb_i64(0, out);
+                        out.push(0x59); // i64.ge_s
+                        out.push(0x20); leb_u(a_loc as u64, out);
+                        out.push(0x20); leb_u(r_loc as u64, out);
+                        out.push(0x85); // i64.xor
+                        out.push(0x42); leb_i64(0, out);
+                        out.push(0x53); // i64.lt_s
+                        out.push(0x71); // i32.and
+                        out.push(0x04); out.push(0x40); out.push(0x00); out.push(0x0B);
+                        out.push(0x20); leb_u(r_loc as u64, out);
+                    }
+                    BinOp::Sub => {
+                        out.push(0x20); leb_u(a_loc as u64, out);
+                        out.push(0x20); leb_u(b_loc as u64, out);
+                        out.push(0x7D); // i64.sub
+                        out.push(0x21); leb_u(r_loc as u64, out);
+                        // ((a ^ b) < 0) && ((a ^ r) < 0) => trap
+                        out.push(0x20); leb_u(a_loc as u64, out);
+                        out.push(0x20); leb_u(b_loc as u64, out);
+                        out.push(0x85); // i64.xor
+                        out.push(0x42); leb_i64(0, out);
+                        out.push(0x53); // i64.lt_s
+                        out.push(0x20); leb_u(a_loc as u64, out);
+                        out.push(0x20); leb_u(r_loc as u64, out);
+                        out.push(0x85); // i64.xor
+                        out.push(0x42); leb_i64(0, out);
+                        out.push(0x53); // i64.lt_s
+                        out.push(0x71); // i32.and
+                        out.push(0x04); out.push(0x40); out.push(0x00); out.push(0x0B);
+                        out.push(0x20); leb_u(r_loc as u64, out);
+                    }
+                    BinOp::Mul => {
+                        // Trap on (-1) * i64::MIN
+                        out.push(0x20); leb_u(a_loc as u64, out);
+                        out.push(0x42); leb_i64(-1, out);
+                        out.push(0x51);
+                        out.push(0x20); leb_u(b_loc as u64, out);
+                        out.push(0x42); leb_i64(i64::MIN, out);
+                        out.push(0x51);
+                        out.push(0x71);
+                        out.push(0x04); out.push(0x40); out.push(0x00); out.push(0x0B);
+                        // if b == 0 { 0 } else { r = a * b; if r / b != a { trap }; r }
+                        out.push(0x20); leb_u(b_loc as u64, out);
+                        out.push(0x50); // i64.eqz
+                        out.push(0x04); out.push(0x7E); // if (result i64)
+                        out.push(0x42); leb_i64(0, out);
+                        out.push(0x05); // else
+                        out.push(0x20); leb_u(a_loc as u64, out);
+                        out.push(0x20); leb_u(b_loc as u64, out);
+                        out.push(0x7E); // i64.mul
+                        out.push(0x21); leb_u(r_loc as u64, out);
+                        out.push(0x20); leb_u(r_loc as u64, out);
+                        out.push(0x20); leb_u(b_loc as u64, out);
+                        out.push(0x7F); // i64.div_s (also traps if a==MIN && b==-1)
+                        out.push(0x20); leb_u(a_loc as u64, out);
+                        out.push(0x52); // i64.ne
+                        out.push(0x04); out.push(0x40); out.push(0x00); out.push(0x0B);
+                        out.push(0x20); leb_u(r_loc as u64, out);
+                        out.push(0x0B); // end if
+                    }
+                    BinOp::Mod => {
+                        // Trap on i64::MIN % -1 (WASM rem_s returns 0; checked ALEPH traps)
+                        out.push(0x20); leb_u(a_loc as u64, out);
+                        out.push(0x42); leb_i64(i64::MIN, out);
+                        out.push(0x51);
+                        out.push(0x20); leb_u(b_loc as u64, out);
+                        out.push(0x42); leb_i64(-1, out);
+                        out.push(0x51);
+                        out.push(0x71);
+                        out.push(0x04); out.push(0x40); out.push(0x00); out.push(0x0B);
+                        out.push(0x20); leb_u(a_loc as u64, out);
+                        out.push(0x20); leb_u(b_loc as u64, out);
+                        out.push(0x81); // i64.rem_s (traps on b==0)
+                    }
+                    _ => unreachable!(),
+                }
+                if expect == WTy::F64 { out.push(0xB9); }
+                return Ok(());
+            }
             wasm_emit_expr(lhs, op_ty, num_params, locals, extra, fn_idx, fn_sigs, mem, out)?;
             wasm_emit_expr(rhs, op_ty, num_params, locals, extra, fn_idx, fn_sigs, mem, out)?;
             match (op_ty, op) {
-                (WTy::I64, BinOp::Add) => out.push(0x7C),
-                (WTy::I64, BinOp::Sub) => out.push(0x7D),
-                (WTy::I64, BinOp::Mul) => out.push(0x7E),
                 (WTy::I64, BinOp::Div) => out.push(0x7F),
-                (WTy::I64, BinOp::Mod) => out.push(0x81),
                 (WTy::I64, BinOp::Eq) => { out.push(0x51); out.push(0xAC); }
                 (WTy::I64, BinOp::Ne) => { out.push(0x52); out.push(0xAC); }
                 (WTy::I64, BinOp::Lt) => { out.push(0x53); out.push(0xAC); }
@@ -2100,7 +2201,12 @@ fn wasm_emit_block(
                     out.push(0x1A);
                 }
             }
-            Stmt::Out { .. } | Stmt::Assert { .. } => { /* documented no-op in pure WASM 1.0 subset */ }
+            Stmt::Assert { cond, .. } => {
+                wasm_emit_expr(cond, WTy::I64, num_params, locals, extra, fn_idx, fn_sigs, mem, out)?;
+                out.push(0x50); // i64.eqz
+                out.push(0x04); out.push(0x40); out.push(0x00); out.push(0x0B); // if void -> unreachable
+            }
+            Stmt::Out { .. } => { /* zero-import WASM 1.0 has no WASI stdout */ }
             other => return Err(format!("unsupported statement in WASM emitter: {:?}", other)),
         }
     }
