@@ -1,0 +1,239 @@
+{
+  "meta": {
+    "timestamp_utc": "2026-12-28T05:30:31Z",
+    "platform": "Linux-6.18.65-x86_64-with-glibc2.39",
+    "python": "3.12.16",
+    "binary_path": "target/release/aleph",
+    "binary_bytes": 1892344,
+    "binary_mb_decimal": 1.892,
+    "budget_mb_decimal": 10.0,
+    "budget_pct": 18.9,
+    "external_rust_crates": 0
+  },
+  "check_latency": {
+    "aleph_check_json": {
+      "runs": 15,
+      "last_rc": 0,
+      "median_ms": 2.9,
+      "p95_ms": 3.03,
+      "min_ms": 2.84,
+      "max_ms": 3.13
+    },
+    "aleph_check_and_effects": {
+      "runs": 15,
+      "last_rc": 0,
+      "median_ms": 2.77,
+      "p95_ms": 2.87,
+      "min_ms": 2.66,
+      "max_ms": 2.89
+    },
+    "python_py_compile_syntax_only": {
+      "runs": 15,
+      "last_rc": 0,
+      "median_ms": 54.19,
+      "p95_ms": 55.47,
+      "min_ms": 52.86,
+      "max_ms": 55.86
+    },
+    "gcc_c11_compile_only": {
+      "runs": 9,
+      "last_rc": 0,
+      "median_ms": 65.73,
+      "p95_ms": 70.19,
+      "min_ms": 64.06,
+      "max_ms": 70.19
+    },
+    "rustc_2021_compile_only": {
+      "runs": 5,
+      "last_rc": 0,
+      "median_ms": 130.81,
+      "p95_ms": 134.48,
+      "min_ms": 130.18,
+      "max_ms": 134.48
+    }
+  },
+  "json_repair": {
+    "repairable_total": 8,
+    "aleph_repaired": 8,
+    "python_json_loads_repaired": 0,
+    "must_reject_total": 4,
+    "aleph_strictly_rejected": 4,
+    "python_json_loads_rejected": 4,
+    "repair_details": [
+      {
+        "case": "fenced_trailing_comma",
+        "aleph_ok": true,
+        "py_strict_ok": false
+      },
+      {
+        "case": "bare_keys_single_quotes",
+        "aleph_ok": true,
+        "py_strict_ok": false
+      },
+      {
+        "case": "comments_and_bare_keys",
+        "aleph_ok": true,
+        "py_strict_ok": false
+      },
+      {
+        "case": "smart_quotes",
+        "aleph_ok": true,
+        "py_strict_ok": false
+      },
+      {
+        "case": "trailing_prose",
+        "aleph_ok": true,
+        "py_strict_ok": false
+      },
+      {
+        "case": "truncated_nested",
+        "aleph_ok": true,
+        "py_strict_ok": false
+      },
+      {
+        "case": "truncated_string",
+        "aleph_ok": true,
+        "py_strict_ok": false
+      },
+      {
+        "case": "url_with_double_slash",
+        "aleph_ok": true,
+        "py_strict_ok": false
+      }
+    ],
+    "reject_details": [
+      {
+        "case": "duplicate_closing",
+        "aleph_rejected": true,
+        "py_strict_rejected": true
+      },
+      {
+        "case": "invalid_undefined",
+        "aleph_rejected": true,
+        "py_strict_rejected": true
+      },
+      {
+        "case": "bare_smart_quote_scalar",
+        "aleph_rejected": true,
+        "py_strict_rejected": true
+      },
+      {
+        "case": "excessive_nesting_300",
+        "aleph_rejected": true,
+        "py_strict_rejected": true
+      }
+    ]
+  },
+  "tool_call_validation": {
+    "total_cases": 8,
+    "aleph_correct": 8,
+    "naive_dict_check_correct": 2,
+    "aleph_run_ms": 3.22,
+    "case_results": [
+      "true",
+      "true",
+      "true",
+      "true",
+      "true",
+      "true",
+      "true",
+      "true"
+    ]
+  },
+  "hole_fill_loop": {
+    "total": 5,
+    "matched_expected": 5,
+    "median_ms": 2.84,
+    "cases": [
+      {
+        "case": "valid_fill",
+        "expect_ok": true,
+        "actual_ok": true,
+        "matched": true,
+        "ms": 2.93
+      },
+      {
+        "case": "postcondition_refuted",
+        "expect_ok": false,
+        "actual_ok": false,
+        "matched": true,
+        "ms": 2.84
+      },
+      {
+        "case": "type_error",
+        "expect_ok": false,
+        "actual_ok": false,
+        "matched": true,
+        "ms": 2.99
+      },
+      {
+        "case": "brace_injection",
+        "expect_ok": false,
+        "actual_ok": false,
+        "matched": true,
+        "ms": 2.64
+      },
+      {
+        "case": "missing_hole",
+        "expect_ok": false,
+        "actual_ok": false,
+        "matched": true,
+        "ms": 2.66
+      }
+    ]
+  },
+  "bundle_and_cert_tamper": {
+    "valid_bundle_accepted": true,
+    "bundle_emit_ms": 2.78,
+    "bundle_verify_ms": 2.79,
+    "attacks_total": 6,
+    "aleph_detected": 6,
+    "source_sha256_only_detected": 1,
+    "attacks": [
+      {
+        "name": "source_modified",
+        "aleph_detected": true,
+        "source_sha256_only_detected": true
+      },
+      {
+        "name": "effects_spoofed",
+        "aleph_detected": true,
+        "source_sha256_only_detected": false
+      },
+      {
+        "name": "alc1_spoofed",
+        "aleph_detected": true,
+        "source_sha256_only_detected": false
+      },
+      {
+        "name": "ir1_spoofed",
+        "aleph_detected": true,
+        "source_sha256_only_detected": false
+      },
+      {
+        "name": "refuted_theorem_bundle",
+        "aleph_detected": true,
+        "source_sha256_only_detected": false
+      },
+      {
+        "name": "cert_count_tampered",
+        "aleph_detected": true,
+        "source_sha256_only_detected": false
+      }
+    ]
+  },
+  "context_memory_budget": {
+    "entries_inserted": 20,
+    "max_tokens_budget": 32,
+    "evicted": 18,
+    "tokens_after_compact": 30,
+    "within_budget": true
+  },
+  "limitations": [
+    "Subprocess latency includes OS process spawn; MCP stdio stays warm and avoids spawn overhead.",
+    "py_compile only checks syntax (not types, units, proofs, or effects); rustc/gcc compile native binaries (different work than ALEPH check).",
+    "json_repair benchmark uses 12 hand-crafted representative fixtures, not a large in-the-wild LLM output sample.",
+    "No live external LLM accuracy benchmark was run (no model API key configured in this VM).",
+    "tool_call validates schemas and tool names locally; actual host tool dispatch remains the caller's responsibility (executed: false)."
+  ]
+}

@@ -35,6 +35,8 @@ mod tests_adversarial;
 mod tests_v07;
 #[cfg(test)]
 mod tests_v08;
+#[cfg(test)]
+mod tests_phase9;
 
 use ast::{DomainKind, Item};
 use printer::{estimate_tokens, format_program, pack_ai, unpack_ai};

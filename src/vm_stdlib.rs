@@ -704,6 +704,12 @@ pub fn call_stdlib_builtin(name: &str, args: &[Value], handles: &mut RuntimeHand
             if args.len() != 3 { return Some(Err("tool_call expects (tool_name, args_map, schema_map)".into())); }
             (|| {
                 let tname = require_str(&args[0], "tool_call")?;
+                if tname.is_empty()
+                    || tname.len() > 64
+                    || !tname.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                {
+                    return Ok(res_err(format!("invalid tool name '{}'", tname)));
+                }
                 let av = value_to_json(&args[1])?;
                 let sc = value_to_json(&args[2])?;
                 if let Err(e) = crate::ai_runtime::validate_schema(&av, &sc) {
@@ -712,6 +718,7 @@ pub fn call_stdlib_builtin(name: &str, args: &[Value], handles: &mut RuntimeHand
                 let mut out = BTreeMap::new();
                 out.insert(MapKey::Str("tool".into()), Value::Str(tname));
                 out.insert(MapKey::Str("validated".into()), Value::Bool(true));
+                out.insert(MapKey::Str("executed".into()), Value::Bool(false));
                 out.insert(MapKey::Str("args".into()), args[1].clone());
                 Ok(res_ok(Value::Map(out)))
             })()
@@ -732,7 +739,7 @@ pub fn call_stdlib_builtin(name: &str, args: &[Value], handles: &mut RuntimeHand
                 let id = require_handle(&args[0], HandleKind::AgentCtx)?;
                 let k = require_str(&args[1], "ctx_put")?;
                 let txt = require_str(&args[2], "ctx_put")?;
-                handles.ctxs.get_mut(id).ok_or("invalid ctx handle")?.put(k, txt);
+                handles.ctxs.get_mut(id).ok_or("invalid ctx handle")?.put(k, txt)?;
                 Ok(Value::Void)
             })()
         }

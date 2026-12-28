@@ -1,13 +1,18 @@
-//! ALEPH v0.8.0 Phase 8 — First-Class AI-Agent Runtime Primitives.
+//! ALEPH v0.8.0 Phase 8/9 — Hardened First-Class AI-Agent Runtime Primitives.
 //!
-//! Directly implements the agent-native capabilities requested for AI coding agents:
-//! - Verified JSON repair (`json_repair`: markdown fences, comments, single/smart quotes,
-//!   bare keys, trailing commas, truncated closers -> strict RFC 8259 validation)
-//! - Recursive schema validation (`validate_schema`) for first-class `tool_call`
-//! - Token-budgeted deterministic working memory (`AgentContext`: `ctx_new/put/get/tokens/compact`)
-//! - Closed-loop hole filling (`fill_hole_in_source` -> re-parse, re-verify, effects, cert)
-//! - IR1 agent query & rewrite engine (`ir_query`: `pure_fns`, `with_effect`, `deps`, `fold`, `match_arms`)
-//! - Self-verifying portable proof bundles (`@ALEPH-BUNDLE-1`: source + `@ALC1` + `@IR1` + effects + `@ALEPH-CERT-1`)
+//! Includes Phase 9 independent audit fixes:
+//! - `json_repair`: handles smart quotes (`“ ”`/`‘ ’`) in both states, trims trailing prose
+//!   after balanced top-level `{...}`/`[...]`, keeps duplicate-closer rejection strict,
+//!   and rejects bare-scalar corruption of malformed structural inputs.
+//! - `validate_schema`: enforces schema object shape, strict `required`/`min`/`max`/`min_len`/`max_len`
+//!   types, `additionalProperties: false` / `additional: false`, and recursion depth <= 64.
+//! - `AgentContext`: bounded entry count (1024), bounded byte size (1 MiB), includes key tokens,
+//!   and honors exact `max_tokens.max(1)` without silently inflating small budgets.
+//! - `fill_hole_in_source`: validates replacement parses as a single isolated expression with
+//!   balanced delimiters (blocks `}` top-level code injection!).
+//! - `@ALEPH-BUNDLE-1`: length-prefixed canonical hash binding `source`, `alc1`, `ir1`, `effects`,
+//!   `inferred_contracts`, and `certificate`; `verify_portable_bundle` independently recomputes
+//!   `effects`/`alc1`/`ir1` from `source` and rejects `refuted`/`unproved`/`diagnostics` unless explicitly unverified.
 
 use crate::agent::{find_holes, report_to_json};
 use crate::ast::*;
@@ -20,15 +25,74 @@ use crate::printer::{estimate_tokens, pack_ai};
 use crate::prover_ext::{emit_proof_certificate, infer_contracts, verify_program_parallel, verify_proof_certificate};
 use std::collections::BTreeMap;
 
+pub const MAX_SCHEMA_DEPTH: usize = 64;
+pub const MAX_CTX_ENTRIES: usize = 1024;
+pub const MAX_CTX_BYTES: usize = 1_048_576;
+
 // ---------------------------------------------------------------------------
 // 1. Verified JSON Repair (strictly validated by crate::json::parse_json)
 // ---------------------------------------------------------------------------
+
+fn trim_trailing_prose(s: &str) -> String {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || (bytes[0] != b'{' && bytes[0] != b'[') {
+        return s.to_string();
+    }
+    let mut stack = Vec::new();
+    let mut in_dq = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_dq {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_dq = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => in_dq = true,
+            b'{' => {
+                if stack.len() >= 256 { return s.to_string(); }
+                stack.push(b'}');
+            }
+            b'[' => {
+                if stack.len() >= 256 { return s.to_string(); }
+                stack.push(b']');
+            }
+            b'}' | b']' => {
+                if stack.last().copied() == Some(b) {
+                    stack.pop();
+                    if stack.is_empty() {
+                        let rest = &s[i + 1..];
+                        let rtrim = rest.trim_start();
+                        // Only strip genuine prose after a balanced root; keep extra `}`/`]` so validation fails loudly!
+                        if !rtrim.is_empty() && !rtrim.starts_with(['}', ']', ',']) {
+                            return s[..=i].to_string();
+                        }
+                        return s.to_string();
+                    }
+                } else {
+                    return s.to_string();
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    s.to_string()
+}
 
 /// Repair common LLM-malformed JSON artifacts and strictly validate via RFC 8259 parser.
 pub fn json_repair(raw: &str) -> Result<Json, String> {
     if let Ok(v) = parse_json(raw.trim()) {
         return Ok(v);
     }
+    let had_struct_punct = raw.contains(['{', '[', ':', '“', '”']);
     let mut s = raw.trim().to_string();
 
     // 1. Strip markdown code fences (```json ... ``` or ``` ... ```)
@@ -42,19 +106,20 @@ pub fn json_repair(raw: &str) -> Result<Json, String> {
         s = s.trim().to_string();
     }
 
-    // Extract outermost {...} or [...] if surrounded by prose
-    if let (Some(first_obj), Some(first_arr)) = (s.find('{'), s.find('[')) {
-        let start = first_obj.min(first_arr);
-        if start > 0 {
-            s = s[start..].to_string();
-        }
-    } else if let Some(start) = s.find('{').or_else(|| s.find('[')) {
+    // Extract starting at outermost '{' or '[' if surrounded by prose
+    let start_pos = match (s.find('{'), s.find('[')) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    if let Some(start) = start_pos {
         if start > 0 {
             s = s[start..].to_string();
         }
     }
 
-    // 2. Normalize smart quotes outside strings & convert single-quoted strings + strip // comments
+    // 2. Normalize smart quotes (both open & close!) & single-quoted strings + strip // comments
     let chars: Vec<char> = s.chars().collect();
     let mut norm = String::with_capacity(s.len() + 16);
     let mut i = 0usize;
@@ -68,26 +133,22 @@ pub fn json_repair(raw: &str) -> Result<Json, String> {
                 i += 2;
                 continue;
             }
-            if c == '"' {
+            if matches!(c, '"' | '”' | '“') {
                 in_dq = false;
+                norm.push('"');
+            } else {
+                norm.push(c);
             }
-            norm.push(c);
             i += 1;
             continue;
         }
         match c {
-            '“' | '”' => {
-                norm.push('"');
-                in_dq = !in_dq;
-                i += 1;
-            }
-            '"' => {
+            '"' | '“' | '”' => {
                 in_dq = true;
                 norm.push('"');
                 i += 1;
             }
             '‘' | '’' | '\'' => {
-                // Convert single-quoted string to double-quoted JSON string
                 norm.push('"');
                 i += 1;
                 while i < chars.len() {
@@ -140,9 +201,7 @@ pub fn json_repair(raw: &str) -> Result<Json, String> {
                 j += 2;
                 continue;
             }
-            if c == '"' {
-                in_dq = false;
-            }
+            if c == '"' { in_dq = false; }
             quoted.push(c);
             j += 1;
             continue;
@@ -216,7 +275,10 @@ pub fn json_repair(raw: &str) -> Result<Json, String> {
         m += 1;
     }
 
-    // 5. Close any truncated '{' or '[' brackets (respecting max depth 256)
+    // 5. Trim trailing non-JSON prose after balanced root (preserves extra closing braces!)
+    let mut cleaned = trim_trailing_prose(cleaned.trim());
+
+    // 6. Close any truncated '{' or '[' brackets (respecting max depth 256)
     let mut stack = Vec::new();
     in_dq = false;
     let cbytes: Vec<char> = cleaned.chars().collect();
@@ -257,20 +319,32 @@ pub fn json_repair(raw: &str) -> Result<Json, String> {
         cleaned.push(closer);
     }
 
-    parse_json(&cleaned).map_err(|e| format!("json_repair failed strict validation: {}", e))
+    let parsed = parse_json(&cleaned).map_err(|e| format!("json_repair failed strict validation: {}", e))?;
+    if had_struct_punct && matches!(parsed, Json::Str(_)) {
+        return Err("json_repair rejected malformed structural input that collapsed to a bare string".into());
+    }
+    Ok(parsed)
 }
 
 // ---------------------------------------------------------------------------
-// 2. Recursive Schema Validation (for first-class tool_call & structured outputs)
+// 2. Recursive Schema Validation (strict against untrusted schemas & payloads)
 // ---------------------------------------------------------------------------
 
-/// Validate a JSON value against a compact JSON schema object (`type`, `required`, `properties`, `min`, `max`, `min_len`, `max_len`, `items`).
+/// Validate a JSON value against a compact JSON schema object (`type`, `required`, `properties`,
+/// `additionalProperties`/`additional`, `min`, `max`, `min_len`, `max_len`, `items`).
 pub fn validate_schema(val: &Json, schema: &Json) -> Result<(), String> {
-    validate_at(val, schema, "$")
+    validate_at(val, schema, "$", 0)
 }
 
-fn validate_at(val: &Json, schema: &Json, path: &str) -> Result<(), String> {
-    if let Some(ty) = schema.get("type").and_then(|v| v.as_str()) {
+fn validate_at(val: &Json, schema: &Json, path: &str, depth: usize) -> Result<(), String> {
+    if depth > MAX_SCHEMA_DEPTH {
+        return Err(format!("{}: schema validation depth exceeds {}", path, MAX_SCHEMA_DEPTH));
+    }
+    if !matches!(schema, Json::Obj(_)) {
+        return Err(format!("{}: invalid schema (expected object)", path));
+    }
+    if let Some(ty_v) = schema.get("type") {
+        let ty = ty_v.as_str().ok_or_else(|| format!("{}: schema 'type' must be a string", path))?;
         let ok = match ty {
             "any" => true,
             "null" | "void" => matches!(val, Json::Null),
@@ -287,57 +361,94 @@ fn validate_at(val: &Json, schema: &Json, path: &str) -> Result<(), String> {
         }
     }
 
-    if let Json::Num(n) = val {
-        if let Some(lo) = schema.get("min").and_then(|v| v.as_f64()) {
+    if let Some(min_v) = schema.get("min") {
+        let lo = min_v.as_f64().filter(|x| x.is_finite()).ok_or_else(|| format!("{}: schema 'min' must be a finite number", path))?;
+        if let Json::Num(n) = val {
             if *n < lo {
                 return Err(format!("{}: value {} < min {}", path, n, lo));
             }
         }
-        if let Some(hi) = schema.get("max").and_then(|v| v.as_f64()) {
+    }
+    if let Some(max_v) = schema.get("max") {
+        let hi = max_v.as_f64().filter(|x| x.is_finite()).ok_or_else(|| format!("{}: schema 'max' must be a finite number", path))?;
+        if let Json::Num(n) = val {
             if *n > hi {
                 return Err(format!("{}: value {} > max {}", path, n, hi));
             }
         }
     }
 
-    if let Json::Str(s) = val {
-        let len = s.chars().count() as f64;
-        if let Some(lo) = schema.get("min_len").and_then(|v| v.as_f64()) {
+    if let Some(minl_v) = schema.get("min_len") {
+        let lo = minl_v.as_f64().filter(|x| x.is_finite() && *x >= 0.0).ok_or_else(|| format!("{}: schema 'min_len' must be a non-negative number", path))?;
+        if let Json::Str(s) = val {
+            let len = s.chars().count() as f64;
             if len < lo {
                 return Err(format!("{}: string length {} < min_len {}", path, len, lo));
             }
         }
-        if let Some(hi) = schema.get("max_len").and_then(|v| v.as_f64()) {
+    }
+    if let Some(maxl_v) = schema.get("max_len") {
+        let hi = maxl_v.as_f64().filter(|x| x.is_finite() && *x >= 0.0).ok_or_else(|| format!("{}: schema 'max_len' must be a non-negative number", path))?;
+        if let Json::Str(s) = val {
+            let len = s.chars().count() as f64;
             if len > hi {
                 return Err(format!("{}: string length {} > max_len {}", path, len, hi));
             }
         }
     }
 
-    if let Json::Arr(xs) = val {
-        if let Some(item_schema) = schema.get("items") {
+    if let Some(item_schema) = schema.get("items") {
+        if !matches!(item_schema, Json::Obj(_)) {
+            return Err(format!("{}: schema 'items' must be an object", path));
+        }
+        if let Json::Arr(xs) = val {
             for (i, x) in xs.iter().enumerate() {
-                validate_at(x, item_schema, &format!("{}[{}]", path, i))?;
+                validate_at(x, item_schema, &format!("{}[{}]", path, i), depth + 1)?;
             }
         }
     }
 
-    if matches!(val, Json::Obj(_)) {
-        if let Some(req) = schema.get("required").and_then(|v| v.as_arr()) {
-            for r in req {
-                if let Some(k) = r.as_str() {
-                    if val.get(k).is_none() {
-                        return Err(format!("{}: missing required field '{}'", path, k));
+    if let Some(req_v) = schema.get("required") {
+        let req = req_v.as_arr().ok_or_else(|| format!("{}: schema 'required' must be an array", path))?;
+        for r in req {
+            let k = r.as_str().ok_or_else(|| format!("{}: schema 'required' entries must be strings", path))?;
+            if matches!(val, Json::Obj(_)) && val.get(k).is_none() {
+                return Err(format!("{}: missing required field '{}'", path, k));
+            }
+        }
+    }
+
+    let props_opt = match schema.get("properties") {
+        None => None,
+        Some(Json::Obj(props)) => Some(props),
+        Some(_) => return Err(format!("{}: schema 'properties' must be an object", path)),
+    };
+    let disallow_extra = schema
+        .get("additionalProperties")
+        .or_else(|| schema.get("additional"))
+        .map(|v| match v {
+            Json::Bool(b) => Ok(!*b),
+            _ => Err(format!("{}: schema 'additionalProperties'/'additional' must be a boolean", path)),
+        })
+        .transpose()?
+        .unwrap_or(false);
+
+    if let Json::Obj(obj_entries) = val {
+        if let Some(props) = props_opt {
+            for (k, prop_schema) in props {
+                if let Some(fv) = val.get(k) {
+                    validate_at(fv, prop_schema, &format!("{}.{}", path, k), depth + 1)?;
+                }
+            }
+            if disallow_extra {
+                for (k, _) in obj_entries {
+                    if !props.iter().any(|(pk, _)| pk == k) {
+                        return Err(format!("{}: unexpected additional field '{}'", path, k));
                     }
                 }
             }
-        }
-        if let Some(Json::Obj(props)) = schema.get("properties") {
-            for (k, prop_schema) in props {
-                if let Some(fv) = val.get(k) {
-                    validate_at(fv, prop_schema, &format!("{}.{}", path, k))?;
-                }
-            }
+        } else if disallow_extra && !obj_entries.is_empty() {
+            return Err(format!("{}: unexpected additional field '{}'", path, obj_entries[0].0));
         }
     }
     Ok(())
@@ -351,21 +462,35 @@ fn validate_at(val: &Json, schema: &Json, path: &str) -> Result<(), String> {
 pub struct AgentContext {
     pub max_tokens: usize,
     entries: BTreeMap<String, (u64, String)>, // key -> (seq, text)
+    total_bytes: usize,
     next_seq: u64,
 }
 
 impl AgentContext {
     pub fn new(max_tokens: usize) -> Self {
         Self {
-            max_tokens: max_tokens.max(16),
+            max_tokens: max_tokens.max(1),
             entries: BTreeMap::new(),
+            total_bytes: 0,
             next_seq: 0,
         }
     }
 
-    pub fn put(&mut self, key: String, text: String) {
+    pub fn put(&mut self, key: String, text: String) -> Result<(), String> {
+        let old_bytes = self.entries.get(&key).map(|(_, s)| key.len() + s.len()).unwrap_or(0);
+        let new_entry_bytes = key.len().saturating_add(text.len());
+        let replacing = self.entries.contains_key(&key);
+        if !replacing && self.entries.len() >= MAX_CTX_ENTRIES {
+            return Err(format!("context entry limit ({}) exceeded", MAX_CTX_ENTRIES));
+        }
+        let next_total = self.total_bytes.saturating_sub(old_bytes).saturating_add(new_entry_bytes);
+        if next_total > MAX_CTX_BYTES {
+            return Err(format!("context byte limit ({}) exceeded", MAX_CTX_BYTES));
+        }
         self.next_seq += 1;
         self.entries.insert(key, (self.next_seq, text));
+        self.total_bytes = next_total;
+        Ok(())
     }
 
     pub fn get(&self, key: &str) -> Option<&str> {
@@ -373,10 +498,13 @@ impl AgentContext {
     }
 
     pub fn tokens(&self) -> usize {
-        self.entries.values().map(|(_, s)| estimate_tokens(s)).sum()
+        self.entries
+            .iter()
+            .map(|(k, (_, s))| estimate_tokens(k) + estimate_tokens(s))
+            .sum()
     }
 
-    /// Evict oldest entries until total estimated tokens <= max_tokens. Returns evicted count.
+    /// Evict oldest entries until total estimated tokens (keys + values) <= max_tokens.
     pub fn compact(&mut self) -> usize {
         let mut evicted = 0usize;
         while self.tokens() > self.max_tokens && !self.entries.is_empty() {
@@ -386,7 +514,9 @@ impl AgentContext {
                 .min_by_key(|(_, (seq, _))| *seq)
                 .map(|(k, _)| k.clone());
             if let Some(k) = oldest {
-                self.entries.remove(&k);
+                if let Some((_, v)) = self.entries.remove(&k) {
+                    self.total_bytes = self.total_bytes.saturating_sub(k.len() + v.len());
+                }
                 evicted += 1;
             } else {
                 break;
@@ -397,8 +527,57 @@ impl AgentContext {
 }
 
 // ---------------------------------------------------------------------------
-// 4. Closed-Loop Typed Hole Fill (`aleph fill` / `aleph_hole_fill`)
+// 4. Closed-Loop Typed Hole Fill (strict single-expression isolation!)
 // ---------------------------------------------------------------------------
+
+fn validate_hole_replacement_expr(replacement: &str) -> Result<(), String> {
+    let trimmed = replacement.trim();
+    if trimmed.is_empty() {
+        return Err("hole replacement expression must not be empty".into());
+    }
+    // Check delimiter balance outside strings so `a } fn evil() {` cannot escape the expression slot.
+    let mut stack = Vec::new();
+    let mut in_str = false;
+    let bytes = trimmed.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' { in_str = false; }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'(' => stack.push(b')'),
+            b'{' => stack.push(b'}'),
+            b'[' => stack.push(b']'),
+            b')' | b'}' | b']' => {
+                if stack.pop() != Some(b) {
+                    return Err("hole replacement rejected: unbalanced delimiters (possible code injection)".into());
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if in_str || !stack.is_empty() {
+        return Err("hole replacement rejected: unclosed string or delimiter".into());
+    }
+    let probe = format!("fn __hole_probe__() {{\n  let __r = ({})\n}}\n", trimmed);
+    let parsed = parse(&probe).map_err(|d| format!("hole replacement is not a valid single expression: {}", d))?;
+    if parsed.items.len() != 1 {
+        return Err("hole replacement rejected: must not declare additional items".into());
+    }
+    match &parsed.items[0] {
+        Item::Fn(f) if f.body.stmts.len() == 1 && f.body.tail.is_none() => Ok(()),
+        _ => Err("hole replacement rejected: must be a single expression".into()),
+    }
+}
 
 fn find_hole_call_span(src: &str, prog: &Program, target_name: &str) -> Option<(usize, usize)> {
     fn walk_block(src: &str, b: &Block, target: &str) -> Option<(usize, usize)> {
@@ -509,14 +688,16 @@ fn find_hole_call_span(src: &str, prog: &Program, target_name: &str) -> Option<(
     None
 }
 
-/// Fill a named `hole("name")` expression, re-parse, re-verify, and return updated code + proof delta.
+/// Fill a named `hole("name")` expression, ensuring replacement is an isolated expression,
+/// then re-parse, re-verify, and return updated code + proof delta.
 pub fn fill_hole_in_source(src: &str, hole_name: &str, replacement: &str) -> Result<Json, String> {
+    validate_hole_replacement_expr(replacement)?;
     let prog = parse(src).map_err(|d| d.to_string())?;
     let (start, end) = find_hole_call_span(src, &prog, hole_name)
         .ok_or_else(|| format!("hole '{}' not found in source", hole_name))?;
     let mut updated = String::with_capacity(src.len() + replacement.len());
     updated.push_str(&src[..start]);
-    updated.push_str(replacement);
+    updated.push_str(replacement.trim());
     updated.push_str(&src[end..]);
 
     let new_prog = parse(&updated).map_err(|d| format!("filled code failed to parse: {}", d))?;
@@ -652,11 +833,39 @@ pub fn ir_query(src: &str, op: &str, arg: Option<&str>) -> Result<Json, String> 
 }
 
 // ---------------------------------------------------------------------------
-// 6. Self-Verifying Portable Proof Bundle (`@ALEPH-BUNDLE-1`)
+// 6. Self-Verifying Portable Proof Bundle (`@ALEPH-BUNDLE-1`, hardened)
 // ---------------------------------------------------------------------------
 
-/// Emit a portable `@ALEPH-BUNDLE-1` JSON carrying source, `@ALC1`, `@IR1`, effects,
-/// inferred contracts, and `@ALEPH-CERT-1` so certificates travel with the code.
+fn bundle_digest(src: &str, alc1: &str, ir1: &str, eff_s: &str, inf_s: &str, cert_bundle: &str) -> String {
+    let payload = format!(
+        "@ALEPH-BUNDLE-1|{}:{}|{}:{}|{}:{}|{}:{}|{}:{}|{}:{}",
+        src.len(), src,
+        alc1.len(), alc1,
+        ir1.len(), ir1,
+        eff_s.len(), eff_s,
+        inf_s.len(), inf_s,
+        cert_bundle.len(), cert_bundle
+    );
+    sha256_hex(payload.as_bytes())
+}
+
+fn inferred_contracts_json(prog: &Program) -> Json {
+    let inferred = infer_contracts(prog);
+    Json::Arr(
+        inferred
+            .iter()
+            .map(|ic| Json::obj(vec![
+                ("target", Json::s(&ic.target)),
+                ("kind", Json::s(ic.kind)),
+                ("formula", Json::s(&ic.formula)),
+                ("method", Json::s(ic.method)),
+            ]))
+            .collect(),
+    )
+}
+
+/// Emit a portable `@ALEPH-BUNDLE-1` JSON binding `source`, `@ALC1`, `@IR1`, `effects`,
+/// `inferred_contracts`, and `@ALEPH-CERT-1` with length-prefixed SHA-256 framing.
 pub fn emit_portable_bundle(src: &str) -> Result<Json, String> {
     let prog = parse(src).map_err(|d| d.to_string())?;
     let report = verify_program_parallel(&prog);
@@ -664,31 +873,24 @@ pub fn emit_portable_bundle(src: &str) -> Result<Json, String> {
     let alc1 = pack_ai(&prog);
     let ir1 = ir::emit_compact(&ir::optimize_and_validate(&ir::lower_program(&prog)).optimized);
     let effs = effects::effects_to_json(&prog);
-    let inferred = infer_contracts(&prog);
-    let inf_json: Vec<Json> = inferred
-        .iter()
-        .map(|ic| Json::obj(vec![
-            ("target", Json::s(&ic.target)),
-            ("kind", Json::s(ic.kind)),
-            ("formula", Json::s(&ic.formula)),
-            ("method", Json::s(ic.method)),
-        ]))
-        .collect();
+    let inf_json = inferred_contracts_json(&prog);
     let cert_bundle = cert.get("bundle_sha256").and_then(|v| v.as_str()).unwrap_or("");
-    let bundle_hash = sha256_hex(format!("@ALEPH-BUNDLE-1|{}|{}|{}|{}", src, alc1, ir1, cert_bundle).as_bytes());
+    let bundle_hash = bundle_digest(src, &alc1, &ir1, &effs.stringify(), &inf_json.stringify(), cert_bundle);
     Ok(Json::obj(vec![
         ("format", Json::s("@ALEPH-BUNDLE-1")),
         ("source", Json::s(src)),
         ("alc1", Json::s(alc1)),
         ("ir1", Json::s(ir1)),
         ("effects", effs),
-        ("inferred_contracts", Json::Arr(inf_json)),
+        ("inferred_contracts", inf_json),
         ("certificate", cert),
         ("bundle_sha256", Json::s(bundle_hash)),
     ]))
 }
 
-/// Independently verify a `@ALEPH-BUNDLE-1` JSON artifact before an agent executes its code.
+/// Independently verify a `@ALEPH-BUNDLE-1` artifact: checks certificate integrity,
+/// recomputes `effects`/`alc1`/`ir1`/`inferred_contracts` directly from `source`, checks
+/// length-prefixed `bundle_sha256`, and rejects refuted/unproved/erroring bundles.
 pub fn verify_portable_bundle(bundle_json: &str) -> Result<String, String> {
     let doc = parse_json(bundle_json).map_err(|e| format!("invalid bundle JSON: {}", e))?;
     if doc.get("format").and_then(|v| v.as_str()) != Some("@ALEPH-BUNDLE-1") {
@@ -697,13 +899,47 @@ pub fn verify_portable_bundle(bundle_json: &str) -> Result<String, String> {
     let src = doc.get("source").and_then(|v| v.as_str()).ok_or("missing source")?;
     let alc1 = doc.get("alc1").and_then(|v| v.as_str()).ok_or("missing alc1")?;
     let ir1 = doc.get("ir1").and_then(|v| v.as_str()).ok_or("missing ir1")?;
+    let effs = doc.get("effects").ok_or("missing effects")?;
+    let infs = doc.get("inferred_contracts").ok_or("missing inferred_contracts")?;
     let cert = doc.get("certificate").ok_or("missing certificate")?;
     let cert_status = verify_proof_certificate(&cert.stringify(), Some(src))?;
+
+    // Independently re-derive metadata from `source` so spoofed effects/IR1/ALC1/contracts cannot pass!
+    let prog = parse(src).map_err(|d| format!("bundle source failed to parse: {}", d))?;
+    let actual_effs = effects::effects_to_json(&prog).stringify();
+    if effs.stringify() != actual_effs {
+        return Err("tampered @ALEPH-BUNDLE-1: effects mismatch against source".into());
+    }
+    let actual_alc1 = pack_ai(&prog);
+    if alc1 != actual_alc1 {
+        return Err("tampered @ALEPH-BUNDLE-1: alc1 mismatch against source".into());
+    }
+    let actual_ir1 = ir::emit_compact(&ir::optimize_and_validate(&ir::lower_program(&prog)).optimized);
+    if ir1 != actual_ir1 {
+        return Err("tampered @ALEPH-BUNDLE-1: ir1 mismatch against source".into());
+    }
+    let actual_infs = inferred_contracts_json(&prog).stringify();
+    if infs.stringify() != actual_infs {
+        return Err("tampered @ALEPH-BUNDLE-1: inferred_contracts mismatch against source".into());
+    }
+
     let cert_bundle = cert.get("bundle_sha256").and_then(|v| v.as_str()).ok_or("missing certificate.bundle_sha256")?;
     let expected = doc.get("bundle_sha256").and_then(|v| v.as_str()).ok_or("missing bundle_sha256")?;
-    let actual = sha256_hex(format!("@ALEPH-BUNDLE-1|{}|{}|{}|{}", src, alc1, ir1, cert_bundle).as_bytes());
+    let actual = bundle_digest(src, alc1, ir1, &actual_effs, &actual_infs, cert_bundle);
     if actual != expected {
         return Err("tampered @ALEPH-BUNDLE-1: bundle_sha256 mismatch".into());
     }
+
+    // Refuse execution trust for bundles carrying refuted/unproved obligations or diagnostics
+    let refuted = cert.get("refuted").and_then(|v| v.as_f64()).unwrap_or(0.0) as usize;
+    let unproved = cert.get("unproved").and_then(|v| v.as_f64()).unwrap_or(0.0) as usize;
+    let diags = cert.get("diagnostics_count").and_then(|v| v.as_f64()).unwrap_or(0.0) as usize;
+    if refuted > 0 || unproved > 0 || diags > 0 {
+        return Err(format!(
+            "BUNDLE_REJECTED @ALEPH-BUNDLE-1: integrity ok but verification incomplete (refuted={} unproved={} diagnostics={})",
+            refuted, unproved, diags
+        ));
+    }
+
     Ok(format!("BUNDLE_VALID @ALEPH-BUNDLE-1 | {} | digest={}", cert_status, &actual[..16]))
 }

@@ -634,6 +634,21 @@ pub fn verify_proof_certificate(cert_json: &str, src_opt: Option<&str>) -> Resul
         }
         hashes.push(computed);
     }
+    if let Some(p_rec) = doc.get("proved").and_then(|v| v.as_f64()) {
+        if p_rec as usize != proved {
+            return Err(format!("tampered certificate: proved count mismatch (recorded={}, actual={})", p_rec as usize, proved));
+        }
+    }
+    if let Some(r_rec) = doc.get("refuted").and_then(|v| v.as_f64()) {
+        if r_rec as usize != refuted {
+            return Err(format!("tampered certificate: refuted count mismatch (recorded={}, actual={})", r_rec as usize, refuted));
+        }
+    }
+    if let Some(u_rec) = doc.get("unproved").and_then(|v| v.as_f64()) {
+        if u_rec as usize != unproved {
+            return Err(format!("tampered certificate: unproved count mismatch (recorded={}, actual={})", u_rec as usize, unproved));
+        }
+    }
     let expected_bundle = doc.get("bundle_sha256").and_then(|v| v.as_str()).ok_or("missing bundle_sha256")?;
     let bundle_input = format!("@ALEPH-CERT-1|{}|{}|{}", source_hash, diag_count, hashes.join(","));
     let actual_bundle = sha256_hex(bundle_input.as_bytes());
