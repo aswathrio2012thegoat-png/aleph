@@ -53,11 +53,21 @@ Raw output: [`bench/results_phase9.json`](../bench/results_phase9.json).
 - Crosswalk scheduled triggers (`*/15`) still hit VM-level DNS failures (`curl: (6)`); interactive turns resolve in ~`3 ms`.
 - GitHub `git push` remains blocked (`HTTP 403` on scoped token, owner task `#m1q43d`).
 
-## 4. Prioritized v0.9 Roadmap (preserving 0 external crates & `< 10 MB` budget)
+## 4. Verified Repo Facts vs Prior Claims & Reconciliation
 
-1. **P0 — `@ALEPH-CERT-2` & Cryptographic Signing (est. +15–30 KB):** Migrate cert obligation hashing to length-prefixed framing and support optional HMAC/Ed25519 signature verification (pure-Rust) for multi-agent provenance without trusted-channel assumptions.
-2. **P0 — Capability-Gated Real Tool Dispatch (est. +20 KB):** Allow embedding hosts to register explicit allow-listed pure/sandboxed tools with effect caps (`--allow-effects pure,fs`) and schema validation before execution.
-3. **P1 — Live Multi-Model Agent Benchmark (0 binary cost):** Run a reproducible suite comparing open/frontier LLMs writing ALEPH (`@ALC1` + `aleph_grammar`) vs Python/TypeScript with exact pass@1, repair-loop count, and proof-rejection metrics.
-4. **P1 — Codegen Parity Completion (est. +40 KB):** Lower `Option`/`Result`/`list`/`match` into C11 (`gcc -O2`) and `struct`/`enum` layout into WASM linear memory so verified programs run identically on all 6 targets.
-5. **P2 — Persistent Context Checkpoints & Incremental LSP (est. +25 KB):** Sandboxed snapshot/restore for `AgentContext` (`ALEPH_FS_ROOT`) and incremental LSP `didChange` plus quick-fix `codeAction`s for `E214`/`E216`/`E218`.
-6. **P2 — Release Cut (`v0.8.0` → `v0.9.0`):** Bump `Cargo.toml` / `SERVER_VERSION` after owner merges `feat/v0.8.0-phase1..9` onto `main`, and add CI checks running `bench/bench_agent_v09.py` for latency/size regressions (`< 2.5 MB` gate).
+- **Public GitHub `main`:** `0aefe36904a11af019e0b868f635260f0f77fe51` (`v0.7.0`, Dec 25, 2026; 51 tests, 19 MCP tools, `1,455,656 bytes`, `0` crates). **Unmodified.**
+- **Local verified `feat/v0.8.0-phase9` (`c685e1e`):** Confirmed `70 passed; 0 failed`, `1,892,344 bytes`, `0` external crates (`cargo tree`), `27` MCP tools, clean ancestry from `0aefe36` (`phase1..phase9`). Still **local-only** because `git push` returns `HTTP 403` (`#m1q43d`).
+- **Measured module coupling on `c685e1e`:** Static `crate::` scan found four real cycles (`types <-> prover`, `vm <-> vm_stdlib`, `vm -> vm_stdlib -> ai_runtime -> agent -> vm`, and `agent -> repl_lsp -> mcp -> agent` / `repl_lsp <-> mcp`). See [`docs/ARCHITECTURE_V09.md`](ARCHITECTURE_V09.md) for the target strict DAG layering.
+- **Sibling hardening branch:** `feat/v0.8.0-phase10` (`6cd2dbb`) implements MCP/JSON-Schema-2020-12/symlink/WASM-1.0 hardening (documented in `docs/PHASE10_EVIDENCE_AND_BOUNDARIES.md` on that branch).
+
+## 5. Prioritized v0.9 Roadmap (aligned with [`docs/ARCHITECTURE_V09.md`](ARCHITECTURE_V09.md))
+
+*All items preserve `0` external crates and `< 10.00 MB` binary target; CERT-2, host dispatch, dependency additions, and `main` merges await explicit owner approval.*
+
+1. **P0 — Reconcile Phase 10 Hardening & Break Module Cycles (est. +5–15 KB):** Extract `hir.rs`/`gates.rs`, break `agent/repl_lsp/mcp/vm` cycles via narrow traits/shared types, and add automated dependency-boundary tests.
+2. **P0 — `@ALEPH-CERT-2` Canonical Framing & Optional Signing (est. +15–25 KB; *owner approval*):** Length-prefixed framing over all fields (incl. compiler version/options), independent source/IR recomputation, explicit distinction between integrity (SHA-256) and trusted identity (pinned key ring).
+3. **P0 — WASM 1.0 Checked `i64` & `assert` Traps (est. +3–8 KB):** Emit checked arithmetic traps and `unreachable` for `Stmt::Assert` before considering opt-in Core 3.0 GC (`--wasm-profile=3.0-gc`).
+4. **P1 — Capability-Gated Tool Registry (est. +20 KB; *owner approval*):** Separate `tool_registry.rs` with declared capabilities, dry-run default (`executed: false`), host consent gate, and audit log.
+5. **P1 — Live Multi-Model Agent Benchmark & C11 Parity (est. +30–40 KB):** Run live `pass@1` benchmark (once API runner/key is provided); lower `Option`/`Result`/`list`/`match` to C11; add prover/math wall-clock timeout.
+6. **P2 — Checkpoints, Incremental LSP, Opt-in WASM 3.0 GC & Release Cut (`v0.9.0`):** Sandboxed `AgentContext` checkpoints (`ALEPH_FS_ROOT`), LSP `didChange`/`codeAction`, benchmark Rust `1.101+` `#[optimize]` (once VM upgrades from `1.100.0`), and bump version on owner merge to `main`.
+
