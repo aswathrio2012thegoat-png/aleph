@@ -155,11 +155,37 @@ fn is_valid_sym_table_line(s: &str) -> bool {
     })
 }
 
+/// Decode an `@ALC1` wire payload into Aleph source text without invoking the parser.
+pub fn unpack_ai_source(packed: &str) -> Result<String, String> {
+    decode_ai_source(packed).map(|(_, src)| src)
+}
+
+/// Decode an `@ALC1` wire payload and parse it with a caller-supplied parser function.
+pub fn unpack_ai_with<F, E>(packed: &str, parse_fn: F) -> Result<Program, String>
+where
+    F: FnOnce(&str) -> Result<Program, E>,
+    E: std::fmt::Display,
+{
+    let (body_non_empty, out) = decode_ai_source(packed)?;
+    if !body_non_empty && out.is_empty() {
+        return Ok(Program { items: Vec::new() });
+    }
+    let prog = parse_fn(&out).map_err(|d| d.to_string())?;
+    if body_non_empty && prog.items.is_empty() {
+        return Err("ALC1 body was non-empty but decoded to 0 items".to_string());
+    }
+    Ok(prog)
+}
+
 pub fn unpack_ai(packed: &str) -> Result<Program, String> {
+    unpack_ai_with(packed, crate::parser::parse)
+}
+
+fn decode_ai_source(packed: &str) -> Result<(bool, String), String> {
     let normalized = packed.replace("\r\n", "\n");
     let Some((header, rest)) = normalized.split_once('\n') else {
         if normalized.trim() == "@ALC1" {
-            return Ok(Program { items: Vec::new() });
+            return Ok((false, String::new()));
         }
         return Err("missing @ALC1 header".to_string());
     };
@@ -242,11 +268,7 @@ pub fn unpack_ai(packed: &str) -> Result<Program, String> {
         i += 1;
     }
 
-    let prog = crate::parser::parse(&out).map_err(|d| d.to_string())?;
-    if !body.trim().is_empty() && prog.items.is_empty() {
-        return Err("ALC1 body was non-empty but decoded to 0 items".to_string());
-    }
-    Ok(prog)
+    Ok((!body.trim().is_empty(), out))
 }
 
 fn kw_to_glyph(w: &str) -> Option<char> {

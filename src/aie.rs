@@ -19,7 +19,10 @@ use crate::types::verify_program;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Instant, SystemTime};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub const AIE_FORMAT_VERSION: u32 = 1;
 
@@ -182,6 +185,7 @@ pub struct AieRunReport {
     pub unproved: usize,
     pub errors: usize,
     pub warnings: usize,
+    pub allow_unproved: bool,
     pub cache_bytes: u64,
     pub items: Vec<CachedVerdict>,
     pub hit_items: Vec<String>,
@@ -197,13 +201,19 @@ impl AieRunReport {
         }
     }
 
+    pub fn has_failure(&self, allow_unproved: bool) -> bool {
+        self.errors > 0 || self.refuted > 0 || (!allow_unproved && self.unproved > 0)
+    }
+
     pub fn has_errors(&self) -> bool {
-        self.errors > 0 || self.refuted > 0
+        self.has_failure(self.allow_unproved)
     }
 
     pub fn to_json(&self) -> Json {
         Json::obj(vec![
             ("format_version", Json::Num(AIE_FORMAT_VERSION as f64)),
+            ("ok", Json::Bool(!self.has_errors())),
+            ("allow_unproved", Json::Bool(self.allow_unproved)),
             ("cache_dir", Json::s(&self.cache_dir)),
             ("total_items", Json::Num(self.total_items as f64)),
             ("hits", Json::Num(self.hits as f64)),
@@ -271,13 +281,17 @@ fn cache_entry_put(dir: &Path, v: &CachedVerdict) -> Result<(), String> {
     }
     fs::create_dir_all(dir).map_err(|e| format!("cannot create cache dir: {}", e))?;
     let target = dir.join(format!("{}.json", v.key_hex));
-    let tmp = dir.join(format!("{}.json.tmp", v.key_hex));
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!("{}.{}.{}.json.tmp", v.key_hex, std::process::id(), seq));
     if is_symlink_path(&target) || is_symlink_path(&tmp) {
         return Err("refusing to overwrite symlink cache entry".into());
     }
     let content = v.to_json().stringify();
     fs::write(&tmp, content.as_bytes()).map_err(|e| format!("cache write failed: {}", e))?;
-    fs::rename(&tmp, &target).map_err(|e| format!("cache atomic rename failed: {}", e))?;
+    if let Err(e) = fs::rename(&tmp, &target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("cache atomic rename failed: {}", e));
+    }
     Ok(())
 }
 
@@ -351,6 +365,78 @@ pub fn cache_prune(dir: &Path) -> Result<Json, String> {
         ("cache_dir", Json::s(dir.to_string_lossy().as_ref())),
         ("removed_entries", Json::Num(removed as f64)),
         ("freed_bytes", Json::Num(freed as f64)),
+    ]))
+}
+
+/// Evict oldest-modified cache entries (`.json` / `.tmp`) until total size is <= `max_bytes`.
+/// Uses `symlink_metadata` exclusively so symlinks are skipped and symlink cache dirs are refused.
+pub fn cache_prune_to_max_bytes(dir: &Path, max_bytes: u64) -> Result<Json, String> {
+    if is_symlink_path(dir) {
+        return Err("refusing to prune symlink cache directory".into());
+    }
+    if !dir.exists() {
+        return Ok(Json::obj(vec![
+            ("cache_dir", Json::s(dir.to_string_lossy().as_ref())),
+            ("max_bytes", Json::Num(max_bytes as f64)),
+            ("removed_entries", Json::Num(0.0)),
+            ("freed_bytes", Json::Num(0.0)),
+            ("remaining_entries", Json::Num(0.0)),
+            ("remaining_bytes", Json::Num(0.0)),
+        ]));
+    }
+    if !dir.is_dir() {
+        return Err("cache path is not a directory".into());
+    }
+
+    let mut files: Vec<(SystemTime, PathBuf, u64)> = Vec::new();
+    let mut total_bytes: u64 = 0;
+    let rd = fs::read_dir(dir).map_err(|e| format!("cannot read cache dir: {}", e))?;
+    for ent in rd.flatten() {
+        let p = ent.path();
+        let Ok(meta) = fs::symlink_metadata(&p) else { continue };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            continue;
+        }
+        let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if !(name.ends_with(".json") || name.ends_with(".tmp")) {
+            continue;
+        }
+        let sz = meta.len();
+        let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        total_bytes = total_bytes.saturating_add(sz);
+        files.push((mtime, p, sz));
+    }
+
+    // Oldest modification time first; deterministic path tie-breaker.
+    files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut removed = 0usize;
+    let mut freed = 0u64;
+    let mut remaining_bytes = total_bytes;
+    let mut remaining_entries = files.len();
+
+    for (_, p, sz) in files {
+        if remaining_bytes <= max_bytes {
+            break;
+        }
+        if is_symlink_path(&p) {
+            continue;
+        }
+        if fs::remove_file(&p).is_ok() {
+            removed += 1;
+            freed = freed.saturating_add(sz);
+            remaining_bytes = remaining_bytes.saturating_sub(sz);
+            remaining_entries = remaining_entries.saturating_sub(1);
+        }
+    }
+
+    Ok(Json::obj(vec![
+        ("cache_dir", Json::s(dir.to_string_lossy().as_ref())),
+        ("max_bytes", Json::Num(max_bytes as f64)),
+        ("removed_entries", Json::Num(removed as f64)),
+        ("freed_bytes", Json::Num(freed as f64)),
+        ("remaining_entries", Json::Num(remaining_entries as f64)),
+        ("remaining_bytes", Json::Num(remaining_bytes as f64)),
     ]))
 }
 
@@ -690,7 +776,23 @@ fn verify_single_unit(unit: &ItemUnit, by_name: &BTreeMap<String, ItemUnit>) -> 
 }
 
 /// Run incremental item-level verification with persistent disk cache and parallel workers.
+/// Keeps backward-compatible behavior (`allow_unproved = true`); use [`incremental_check_with_policy`]
+/// with `allow_unproved = false` (or [`AieRunReport::has_failure`]) to fail closed on unproved items.
 pub fn incremental_check(src: &str, cache_dir: &Path, jobs: usize) -> Result<AieRunReport, String> {
+    incremental_check_with_policy(src, cache_dir, jobs, true)
+}
+
+/// Run incremental item-level verification with explicit `allow_unproved` fail-closed policy.
+/// Rejects symlink cache directories immediately.
+pub fn incremental_check_with_policy(
+    src: &str,
+    cache_dir: &Path,
+    jobs: usize,
+    allow_unproved: bool,
+) -> Result<AieRunReport, String> {
+    if is_symlink_path(cache_dir) {
+        return Err("refusing to use symlink cache directory".into());
+    }
     let t0 = Instant::now();
     let prog = parse(src).map_err(|d| d.to_string())?;
     let units = build_item_units(&prog);
@@ -773,9 +875,204 @@ pub fn incremental_check(src: &str, cache_dir: &Path, jobs: usize) -> Result<Aie
         unproved,
         errors,
         warnings,
+        allow_unproved,
         cache_bytes,
         items,
         hit_items,
         miss_items,
     })
+}
+
+/// Fail-closed parallel multi-file workspace incremental checker via `std::thread::scope`.
+/// Rejects symlink cache directories and symlink input files.
+pub fn incremental_check_files(
+    paths: &[PathBuf],
+    cache_dir: &Path,
+    jobs: usize,
+) -> Result<Json, String> {
+    incremental_check_files_with_policy(paths, cache_dir, jobs, false)
+}
+
+/// Parallel multi-file workspace incremental checker with explicit `allow_unproved` policy.
+pub fn incremental_check_files_with_policy(
+    paths: &[PathBuf],
+    cache_dir: &Path,
+    jobs: usize,
+    allow_unproved: bool,
+) -> Result<Json, String> {
+    if is_symlink_path(cache_dir) {
+        return Err("refusing to use symlink cache directory".into());
+    }
+    let t0 = Instant::now();
+    if paths.is_empty() {
+        let st = cache_stats(cache_dir);
+        let cache_bytes = st.get("bytes").and_then(|x| x.as_f64()).unwrap_or(0.0) as u64;
+        return Ok(Json::obj(vec![
+            ("format_version", Json::Num(AIE_FORMAT_VERSION as f64)),
+            ("ok", Json::Bool(true)),
+            ("allow_unproved", Json::Bool(allow_unproved)),
+            ("cache_dir", Json::s(cache_dir.to_string_lossy().as_ref())),
+            ("files_checked", Json::Num(0.0)),
+            ("jobs_used", Json::Num(0.0)),
+            ("total_items", Json::Num(0.0)),
+            ("hits", Json::Num(0.0)),
+            ("misses", Json::Num(0.0)),
+            ("hit_rate", Json::Num(0.0)),
+            ("proved", Json::Num(0.0)),
+            ("refuted", Json::Num(0.0)),
+            ("unproved", Json::Num(0.0)),
+            ("errors", Json::Num(0.0)),
+            ("warnings", Json::Num(0.0)),
+            ("io_errors", Json::Num(0.0)),
+            ("elapsed_ms", Json::Num(t0.elapsed().as_secs_f64() * 1000.0)),
+            ("cache_bytes", Json::Num(cache_bytes as f64)),
+            ("files", Json::Arr(Vec::new())),
+        ]));
+    }
+
+    fn check_one_file(path: &Path, cache_dir: &Path, allow_unproved: bool) -> Result<AieRunReport, String> {
+        let meta = fs::symlink_metadata(path)
+            .map_err(|e| format!("cannot stat '{}': {}", path.display(), e))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!("refusing to read symlink source file '{}'", path.display()));
+        }
+        if !meta.file_type().is_file() {
+            return Err(format!("source path is not a regular file '{}'", path.display()));
+        }
+        let src = fs::read_to_string(path)
+            .map_err(|e| format!("failed to read '{}': {}", path.display(), e))?;
+        incremental_check_with_policy(&src, cache_dir, 1, allow_unproved)
+    }
+
+    let indexed: Vec<(usize, &PathBuf)> = paths.iter().enumerate().collect();
+    let eff_jobs = jobs.clamp(1, 16).min(indexed.len());
+    let mut outcomes: Vec<(usize, String, Result<AieRunReport, String>)> =
+        Vec::with_capacity(indexed.len());
+
+    if eff_jobs <= 1 || indexed.len() <= 1 {
+        for (idx, p) in indexed {
+            outcomes.push((idx, p.to_string_lossy().to_string(), check_one_file(p, cache_dir, allow_unproved)));
+        }
+    } else {
+        let chunk_size = (indexed.len() + eff_jobs - 1) / eff_jobs;
+        let parts: Vec<Vec<(usize, String, Result<AieRunReport, String>)>> =
+            std::thread::scope(|s| {
+                let handles: Vec<_> = indexed
+                    .chunks(chunk_size)
+                    .map(|chunk| {
+                        let chunk_vec: Vec<(usize, PathBuf)> =
+                            chunk.iter().map(|(i, p)| (*i, (*p).clone())).collect();
+                        s.spawn(move || {
+                            chunk_vec
+                                .into_iter()
+                                .map(|(idx, p)| {
+                                    let res = check_one_file(&p, cache_dir, allow_unproved);
+                                    (idx, p.to_string_lossy().to_string(), res)
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .enumerate()
+                    .map(|(ci, h)| {
+                        h.join().unwrap_or_else(|_| {
+                            indexed
+                                .chunks(chunk_size)
+                                .nth(ci)
+                                .unwrap_or(&[])
+                                .iter()
+                                .map(|(idx, p)| {
+                                    (
+                                        *idx,
+                                        p.to_string_lossy().to_string(),
+                                        Err("worker thread panicked".into()),
+                                    )
+                                })
+                                .collect()
+                        })
+                    })
+                    .collect()
+            });
+        for pv in parts {
+            outcomes.extend(pv);
+        }
+    }
+
+    outcomes.sort_by_key(|(idx, _, _)| *idx);
+
+    let mut total_items = 0usize;
+    let mut total_hits = 0usize;
+    let mut total_misses = 0usize;
+    let mut total_proved = 0usize;
+    let mut total_refuted = 0usize;
+    let mut total_unproved = 0usize;
+    let mut total_errors = 0usize;
+    let mut total_warnings = 0usize;
+    let mut io_errors = 0usize;
+    let mut file_entries = Vec::with_capacity(outcomes.len());
+
+    for (_, path_str, res) in outcomes {
+        match res {
+            Ok(rep) => {
+                let file_ok = !rep.has_failure(allow_unproved);
+                total_items += rep.total_items;
+                total_hits += rep.hits;
+                total_misses += rep.misses;
+                total_proved += rep.proved;
+                total_refuted += rep.refuted;
+                total_unproved += rep.unproved;
+                total_errors += rep.errors;
+                total_warnings += rep.warnings;
+                file_entries.push(Json::obj(vec![
+                    ("path", Json::s(path_str)),
+                    ("ok", Json::Bool(file_ok)),
+                    ("report", rep.to_json()),
+                ]));
+            }
+            Err(err) => {
+                io_errors += 1;
+                file_entries.push(Json::obj(vec![
+                    ("path", Json::s(path_str)),
+                    ("ok", Json::Bool(false)),
+                    ("error", Json::s(err)),
+                ]));
+            }
+        }
+    }
+
+    let hit_rate = if total_items == 0 {
+        0.0
+    } else {
+        total_hits as f64 / total_items as f64
+    };
+    let ok = io_errors == 0
+        && total_errors == 0
+        && total_refuted == 0
+        && (allow_unproved || total_unproved == 0);
+    let st = cache_stats(cache_dir);
+    let cache_bytes = st.get("bytes").and_then(|x| x.as_f64()).unwrap_or(0.0) as u64;
+
+    Ok(Json::obj(vec![
+        ("format_version", Json::Num(AIE_FORMAT_VERSION as f64)),
+        ("ok", Json::Bool(ok)),
+        ("allow_unproved", Json::Bool(allow_unproved)),
+        ("cache_dir", Json::s(cache_dir.to_string_lossy().as_ref())),
+        ("files_checked", Json::Num(paths.len() as f64)),
+        ("jobs_used", Json::Num(eff_jobs as f64)),
+        ("total_items", Json::Num(total_items as f64)),
+        ("hits", Json::Num(total_hits as f64)),
+        ("misses", Json::Num(total_misses as f64)),
+        ("hit_rate", Json::Num(hit_rate)),
+        ("proved", Json::Num(total_proved as f64)),
+        ("refuted", Json::Num(total_refuted as f64)),
+        ("unproved", Json::Num(total_unproved as f64)),
+        ("errors", Json::Num(total_errors as f64)),
+        ("warnings", Json::Num(total_warnings as f64)),
+        ("io_errors", Json::Num(io_errors as f64)),
+        ("elapsed_ms", Json::Num(t0.elapsed().as_secs_f64() * 1000.0)),
+        ("cache_bytes", Json::Num(cache_bytes as f64)),
+        ("files", Json::Arr(file_entries)),
+    ]))
 }

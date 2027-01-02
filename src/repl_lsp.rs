@@ -3,16 +3,21 @@
 //! Pure-Rust, zero external dependencies, reusing the existing lexer/parser,
 //! formal verifier, prover contract inference, flat-arena VM, and RFC 8259 JSON engine.
 
+use crate::aes::{self, Cap};
+use crate::asme;
 use crate::ast::*;
+use crate::dx;
+use crate::effects;
+use crate::expr_ops::format_type_expr;
 use crate::json::{parse_json, Json};
 use crate::parser::parse;
-use crate::printer::format_expr_str;
+use crate::printer::{format_expr_str, format_program};
 use crate::prover::ProofStatus;
 use crate::prover_ext;
-use crate::span::{Severity, Span};
+use crate::span::{Diagnostic, Severity, Span};
 use crate::types::verify_program;
 use crate::vm::run_program;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io::{self, BufRead, IsTerminal, Write};
 
 const MAX_LSP_BODY_BYTES: usize = 16 * 1024 * 1024;
@@ -307,6 +312,8 @@ pub fn run_repl() -> Result<(), String> {
 #[derive(Default)]
 pub struct LspState {
     pub docs: HashMap<String, String>,
+    pub allowed_caps: Option<BTreeSet<Cap>>,
+    pub provided_caps: Option<BTreeSet<Cap>>,
     pub shutdown_requested: bool,
     pub exit_code: Option<i32>,
 }
@@ -315,37 +322,6 @@ impl LspState {
     pub fn new() -> Self {
         Self::default()
     }
-}
-
-fn format_type_expr(t: &TypeExpr) -> String {
-    let mut s = match &t.kind {
-        TypeKind::Int => "int".into(),
-        TypeKind::Float => "float".into(),
-        TypeKind::Bool => "bool".into(),
-        TypeKind::Str => "str".into(),
-        TypeKind::UnitVoid => "()".into(),
-        TypeKind::List(inner) => format!("list<{}>", format_type_expr(inner)),
-        TypeKind::Map(k, v) => format!("map<{}, {}>", format_type_expr(k), format_type_expr(v)),
-        TypeKind::Option(inner) => format!("Option<{}>", format_type_expr(inner)),
-        TypeKind::Result(ok, err) => format!("Result<{}, {}>", format_type_expr(ok), format_type_expr(err)),
-        TypeKind::Tuple(ts) => format!("({})", ts.iter().map(format_type_expr).collect::<Vec<_>>().join(", ")),
-        TypeKind::Named(n) => n.clone(),
-        TypeKind::Any => "any".into(),
-    };
-    if let Some(u) = &t.unit {
-        s.push(' ');
-        s.push_str(&u.to_string());
-    }
-    if let Some(r) = &t.refine {
-        match r {
-            Refine::Range(lo, hi) => s.push_str(&format!("[{}..{}]", format_expr_str(lo), format_expr_str(hi))),
-            Refine::Pred(vn, pred) => s.push_str(&format!(" {{ {}: {} }}", vn, format_expr_str(pred))),
-        }
-    }
-    if t.owned {
-        s = format!("own {}", s);
-    }
-    s
 }
 
 fn lsp_range(span: Span) -> Json {
@@ -358,7 +334,97 @@ fn lsp_range(span: Span) -> Json {
     ])
 }
 
-fn publish_diagnostics(uri: &str, src: &str) -> Json {
+fn lsp_range_pos(start_line: usize, start_char: usize, end_line: usize, end_char: usize) -> Json {
+    Json::obj(vec![
+        ("start", Json::obj(vec![("line", Json::Num(start_line as f64)), ("character", Json::Num(start_char as f64))])),
+        ("end", Json::obj(vec![("line", Json::Num(end_line as f64)), ("character", Json::Num(end_char as f64))])),
+    ])
+}
+
+fn end_position(src: &str) -> (usize, usize) {
+    let mut line = 0usize;
+    let mut col_u16 = 0usize;
+    for ch in src.chars() {
+        if ch == '\n' {
+            line += 1;
+            col_u16 = 0;
+        } else {
+            col_u16 += ch.len_utf16();
+        }
+    }
+    (line, col_u16)
+}
+
+fn pos_to_byte_offset(src: &str, target_line: usize, target_col_u16: usize) -> usize {
+    let mut line = 0usize;
+    let mut col_u16 = 0usize;
+    for (idx, ch) in src.char_indices() {
+        if line == target_line && col_u16 >= target_col_u16 {
+            return idx;
+        }
+        if ch == '\n' {
+            if line == target_line {
+                return idx;
+            }
+            line += 1;
+            col_u16 = 0;
+        } else if line == target_line {
+            let next_col = col_u16 + ch.len_utf16();
+            if next_col > target_col_u16 {
+                return idx;
+            }
+            col_u16 = next_col;
+        }
+    }
+    src.len()
+}
+
+fn apply_content_change(current: &str, change: &Json) -> Option<String> {
+    let new_text = change.get("text").and_then(|v| v.as_str())?;
+    let Some(range) = change.get("range") else {
+        return Some(new_text.to_string());
+    };
+    let s = range.get("start")?;
+    let e = range.get("end")?;
+    let s_line = s.get("line").and_then(|v| v.as_f64()).map(|n| n.max(0.0) as usize).unwrap_or(0);
+    let s_char = s.get("character").and_then(|v| v.as_f64()).map(|n| n.max(0.0) as usize).unwrap_or(0);
+    let e_line = e.get("line").and_then(|v| v.as_f64()).map(|n| n.max(0.0) as usize).unwrap_or(s_line);
+    let e_char = e.get("character").and_then(|v| v.as_f64()).map(|n| n.max(0.0) as usize).unwrap_or(s_char);
+    let start_b = pos_to_byte_offset(current, s_line, s_char);
+    let end_b = pos_to_byte_offset(current, e_line, e_char).max(start_b);
+    let mut updated = String::with_capacity(current.len() - (end_b - start_b) + new_text.len());
+    updated.push_str(&current[..start_b]);
+    updated.push_str(new_text);
+    updated.push_str(&current[end_b..]);
+    Some(updated)
+}
+
+fn diag_to_lsp(d: &Diagnostic, source: &str) -> Json {
+    let sev = match d.severity {
+        Severity::Error => 1.0,
+        Severity::Warning => 2.0,
+        Severity::Info | Severity::Proof | Severity::Prune => 3.0,
+    };
+    let mut msg = d.message.clone();
+    if let Some(h) = &d.hint {
+        msg.push_str(&format!(" (hint: {})", h));
+    }
+    Json::obj(vec![
+        ("range", lsp_range(d.span)),
+        ("severity", Json::Num(sev)),
+        ("code", Json::s(d.code)),
+        ("source", Json::s(source)),
+        ("message", Json::s(msg)),
+    ])
+}
+
+/// Collect LSP diagnostics across parse, types/prover, ASME (`S001..S009`),
+/// AES (`C001`/`C002`), and DX lint (`L001..L007`).
+pub fn lsp_diagnostics_for(
+    src: &str,
+    allowed_caps: Option<&BTreeSet<Cap>>,
+    provided_caps: Option<&BTreeSet<Cap>>,
+) -> Vec<Json> {
     let mut diags = Vec::new();
     match parse(src) {
         Err(d) => {
@@ -373,22 +439,7 @@ fn publish_diagnostics(uri: &str, src: &str) -> Json {
         Ok(prog) => {
             let rep = verify_program(&prog);
             for d in &rep.diagnostics {
-                let sev = match d.severity {
-                    Severity::Error => 1.0,
-                    Severity::Warning => 2.0,
-                    Severity::Info | Severity::Proof | Severity::Prune => 3.0,
-                };
-                let mut msg = d.message.clone();
-                if let Some(h) = &d.hint {
-                    msg.push_str(&format!(" (hint: {})", h));
-                }
-                diags.push(Json::obj(vec![
-                    ("range", lsp_range(d.span)),
-                    ("severity", Json::Num(sev)),
-                    ("code", Json::s(d.code)),
-                    ("source", Json::s("aleph")),
-                    ("message", Json::s(msg)),
-                ]));
+                diags.push(diag_to_lsp(d, "aleph"));
             }
             for p in &rep.proofs {
                 if p.status == ProofStatus::Refuted {
@@ -401,8 +452,30 @@ fn publish_diagnostics(uri: &str, src: &str) -> Json {
                     ]));
                 }
             }
+            let asme_rep = asme::analyze_program(&prog);
+            for d in &asme_rep.diagnostics {
+                diags.push(diag_to_lsp(d, "aleph-asme"));
+            }
+            let aes_rep = aes::analyze_capabilities(&prog, allowed_caps, provided_caps);
+            for d in &aes_rep.diagnostics {
+                diags.push(diag_to_lsp(d, "aleph-aes"));
+            }
+            let lint_diags = dx::lint_program(&prog);
+            for d in &lint_diags {
+                diags.push(diag_to_lsp(d, "aleph-lint"));
+            }
         }
     }
+    diags
+}
+
+fn publish_diagnostics_with_caps(
+    uri: &str,
+    src: &str,
+    allowed_caps: Option<&BTreeSet<Cap>>,
+    provided_caps: Option<&BTreeSet<Cap>>,
+) -> Json {
+    let diags = lsp_diagnostics_for(src, allowed_caps, provided_caps);
     Json::obj(vec![
         ("jsonrpc", Json::s("2.0")),
         ("method", Json::s("textDocument/publishDiagnostics")),
@@ -414,6 +487,161 @@ fn publish_diagnostics(uri: &str, src: &str) -> Json {
             ]),
         ),
     ])
+}
+
+fn format_document_edits(src: &str) -> Option<Vec<Json>> {
+    let prog = parse(src).ok()?;
+    let formatted = format_program(&prog);
+    let norm = |s: &str| s.replace("\r\n", "\n").trim_end().to_string();
+    if norm(src) == norm(&formatted) {
+        return Some(Vec::new());
+    }
+    let (end_line, end_col) = end_position(src);
+    Some(vec![Json::obj(vec![
+        ("range", lsp_range_pos(0, 0, end_line, end_col)),
+        ("newText", Json::s(formatted)),
+    ])])
+}
+
+fn code_action_edit(uri: &str, edits: Vec<Json>) -> Json {
+    Json::obj(vec![("changes", Json::obj(vec![(uri, Json::Arr(edits))]))])
+}
+
+fn extract_quoted_name(msg: &str, prefix: &str) -> Option<String> {
+    let rest = msg.strip_prefix(prefix)?;
+    let end = rest.find('\'')?;
+    let name = &rest[..end];
+    if name.is_empty() { None } else { Some(name.to_string()) }
+}
+
+fn find_let_binding_col(line: &str, name: &str) -> Option<usize> {
+    let code = line.split("//").next().unwrap_or(line);
+    let bytes = code.as_bytes();
+    let is_id = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    for kw in ["let mut ", "let ", "mut "] {
+        for (pos, _) in code.match_indices(kw) {
+            let start = pos + kw.len();
+            if code[start..].starts_with(name) {
+                let end = start + name.len();
+                let boundary_ok = end >= bytes.len() || !is_id(bytes[end]);
+                if boundary_ok {
+                    return Some(code[..start].encode_utf16().count());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn line_indent(line: &str) -> &str {
+    let n = line.bytes().take_while(|b| *b == b' ' || *b == b'\t').count();
+    &line[..n]
+}
+
+fn build_code_actions(uri: &str, src: &str, diag_items: &[Json]) -> Vec<Json> {
+    let lines: Vec<&str> = src.lines().collect();
+    let mut actions = Vec::new();
+    let mut added_hole_lines = BTreeSet::new();
+    let mut added_e218_lines = BTreeSet::new();
+    let mut saw_e218 = false;
+
+    for d in diag_items {
+        let code = d.get("code").and_then(|v| v.as_str()).unwrap_or("");
+        let msg = d.get("message").and_then(|v| v.as_str()).unwrap_or("");
+        let line0 = d
+            .get("range")
+            .and_then(|r| r.get("start"))
+            .and_then(|s| s.get("line"))
+            .and_then(|v| v.as_f64())
+            .map(|n| n.max(0.0) as usize)
+            .unwrap_or(0);
+
+        match code {
+            "L001" => {
+                if let Some(name) = extract_quoted_name(msg, "unused local binding '") {
+                    if !name.starts_with('_') {
+                        if let Some(line) = lines.get(line0) {
+                            if let Some(col_u16) = find_let_binding_col(line, &name) {
+                                let edit = Json::obj(vec![
+                                    ("range", lsp_range_pos(line0, col_u16, line0, col_u16)),
+                                    ("newText", Json::s("_")),
+                                ]);
+                                actions.push(Json::obj(vec![
+                                    ("title", Json::s(format!("Prefix unused binding '{}' with '_'", name))),
+                                    ("kind", Json::s("quickfix")),
+                                    ("isPreferred", Json::Bool(true)),
+                                    ("diagnostics", Json::Arr(vec![d.clone()])),
+                                    ("edit", code_action_edit(uri, vec![edit])),
+                                ]));
+                            }
+                        }
+                    }
+                }
+            }
+            "L003" => {
+                let target_line = (line0..lines.len()).find(|&idx| lines[idx].contains("hole("));
+                if let Some(tl) = target_line {
+                    if added_hole_lines.insert(tl) {
+                        let indent = line_indent(lines[tl]);
+                        let already_hinted = tl > 0 && lines[tl - 1].contains("TODO(aleph): fill hole()");
+                        if !already_hinted {
+                            let hint_line = format!(
+                                "{}// TODO(aleph): fill hole() with a typed expression matching contract\n",
+                                indent
+                            );
+                            let edit = Json::obj(vec![
+                                ("range", lsp_range_pos(tl, 0, tl, 0)),
+                                ("newText", Json::s(hint_line)),
+                            ]);
+                            actions.push(Json::obj(vec![
+                                ("title", Json::s("Insert repair hint comment for hole()")),
+                                ("kind", Json::s("quickfix")),
+                                ("diagnostics", Json::Arr(vec![d.clone()])),
+                                ("edit", code_action_edit(uri, vec![edit])),
+                            ]));
+                        }
+                    }
+                }
+            }
+            "E218" => {
+                saw_e218 = true;
+                if let Some(line) = lines.get(line0) {
+                    if added_e218_lines.insert(line0) {
+                        let indent = line_indent(line);
+                        let hint_line = format!(
+                            "{}// TODO(aleph): remove impure call or lift effect outside pure boundary (E218)\n",
+                            indent
+                        );
+                        let edit = Json::obj(vec![
+                            ("range", lsp_range_pos(line0, 0, line0, 0)),
+                            ("newText", Json::s(hint_line)),
+                        ]);
+                        actions.push(Json::obj(vec![
+                            ("title", Json::s("Insert purity remediation hint (E218)")),
+                            ("kind", Json::s("quickfix")),
+                            ("diagnostics", Json::Arr(vec![d.clone()])),
+                            ("edit", code_action_edit(uri, vec![edit])),
+                        ]));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(fmt_edits) = format_document_edits(src) {
+        if !fmt_edits.is_empty() {
+            let kind = if saw_e218 { "quickfix" } else { "source.format" };
+            actions.push(Json::obj(vec![
+                ("title", Json::s("Format document (ALEPH canonical)")),
+                ("kind", Json::s(kind)),
+                ("isPreferred", Json::Bool(!saw_e218)),
+                ("edit", code_action_edit(uri, fmt_edits)),
+            ]));
+        }
+    }
+
+    actions
 }
 
 fn word_at(src: &str, line0: usize, col0: usize) -> Option<String> {
@@ -483,7 +711,9 @@ pub fn lsp_hover_markdown(src: &str, line0: usize, col0: usize) -> Option<String
 fn hover_info(src: &str, line0: usize, col0: usize) -> Option<String> {
     let word = word_at(src, line0, col0)?;
     let prog = parse(src).ok()?;
-    let effects = crate::effects::infer_effects(&prog);
+    let effs = effects::infer_effects(&prog);
+    let aes_rep = aes::analyze_capabilities(&prog, None, None);
+    let asme_rep = asme::analyze_program(&prog);
     let inferred = prover_ext::infer_contracts(&prog);
     for item in &prog.items {
         match item {
@@ -491,8 +721,44 @@ fn hover_info(src: &str, line0: usize, col0: usize) -> Option<String> {
                 let ps: Vec<String> = f.params.iter().map(|p| format!("{}: {}", p.name, format_type_expr(&p.ty))).collect();
                 let ret = f.ret.as_ref().map(|r| format!(" -> {}", format_type_expr(r))).unwrap_or_default();
                 let mut doc = format!("```aleph\nfn {}({}){}\n```", f.name, ps.join(", "), ret);
-                if let Some(eff) = effects.get(&f.name) {
+                if let Some(eff) = effs.get(&f.name) {
                     doc.push_str(&format!("\n- `effects: {}`", eff.format()));
+                }
+                if let Some(cap_sum) = aes_rep.functions.get(&f.name) {
+                    if cap_sum.caps.is_empty() {
+                        doc.push_str("\n- `capabilities: none`");
+                    } else {
+                        let cs: Vec<&str> = cap_sum.caps.iter().map(|c| c.as_str()).collect();
+                        doc.push_str(&format!("\n- `capabilities: {}`", cs.join(", ")));
+                    }
+                    if !cap_sum.failures.is_empty() {
+                        let fs: Vec<String> = cap_sum.failures.iter().map(|fk| fk.label()).collect();
+                        doc.push_str(&format!("\n- `failures: {}`", fs.join(", ")));
+                    }
+                    if !cap_sum.provided_services.is_empty() {
+                        let pv: Vec<&str> = cap_sum.provided_services.iter().map(|c| c.as_str()).collect();
+                        doc.push_str(&format!("\n- `provides: {}`", pv.join(", ")));
+                    }
+                }
+                if let Some(mem) = asme_rep.summaries.get(&f.name) {
+                    let mut parts = Vec::new();
+                    if !mem.mutated_params.is_empty() {
+                        let ms: Vec<&str> = mem.mutated_params.iter().map(String::as_str).collect();
+                        parts.push(format!("mutates=[{}]", ms.join(", ")));
+                    }
+                    if !mem.consumed_params.is_empty() {
+                        let cs: Vec<&str> = mem.consumed_params.iter().map(String::as_str).collect();
+                        parts.push(format!("consumes=[{}]", cs.join(", ")));
+                    }
+                    if !mem.return_origins.is_empty() {
+                        let rs: Vec<&str> = mem.return_origins.iter().map(String::as_str).collect();
+                        parts.push(format!("return_origins=[{}]", rs.join(", ")));
+                    }
+                    if parts.is_empty() {
+                        doc.push_str("\n- `memory: read-only`");
+                    } else {
+                        doc.push_str(&format!("\n- `memory: {}`", parts.join(", ")));
+                    }
                 }
                 for pre in &f.pres {
                     doc.push_str(&format!("\n- `pre {}`", format_expr_str(pre)));
@@ -565,6 +831,19 @@ fn document_symbols(src: &str) -> Vec<Json> {
     syms
 }
 
+fn parse_opt_cap_set(val: Option<&Json>) -> Option<BTreeSet<Cap>> {
+    let arr = val?.as_arr()?;
+    let mut set = BTreeSet::new();
+    for item in arr {
+        if let Some(s) = item.as_str() {
+            if let Some(c) = Cap::parse(s) {
+                set.insert(c);
+            }
+        }
+    }
+    Some(set)
+}
+
 fn jsonrpc_result(id: Json, result: Json) -> Json {
     Json::obj(vec![("jsonrpc", Json::s("2.0")), ("id", id), ("result", result)])
 }
@@ -588,10 +867,16 @@ pub fn handle_lsp_message(state: &mut LspState, msg: &Json) -> Vec<Json> {
 
     match method {
         "initialize" => {
+            if let Some(init_opts) = params.and_then(|p| p.get("initializationOptions")) {
+                state.allowed_caps = parse_opt_cap_set(init_opts.get("allowed_caps"));
+                state.provided_caps = parse_opt_cap_set(init_opts.get("provided_caps"));
+            }
             let caps = Json::obj(vec![
-                ("textDocumentSync", Json::Num(1.0)),
+                ("textDocumentSync", Json::Num(2.0)),
                 ("hoverProvider", Json::Bool(true)),
                 ("documentSymbolProvider", Json::Bool(true)),
+                ("documentFormattingProvider", Json::Bool(true)),
+                ("codeActionProvider", Json::Bool(true)),
             ]);
             let res = Json::obj(vec![
                 ("capabilities", caps),
@@ -607,7 +892,12 @@ pub fn handle_lsp_message(state: &mut LspState, msg: &Json) -> Vec<Json> {
             if let Some(td) = params.and_then(|p| p.get("textDocument")) {
                 if let (Some(uri), Some(text)) = (td.get("uri").and_then(|v| v.as_str()), td.get("text").and_then(|v| v.as_str())) {
                     state.docs.insert(uri.to_string(), text.to_string());
-                    return vec![publish_diagnostics(uri, text)];
+                    return vec![publish_diagnostics_with_caps(
+                        uri,
+                        text,
+                        state.allowed_caps.as_ref(),
+                        state.provided_caps.as_ref(),
+                    )];
                 }
             }
             Vec::new()
@@ -617,9 +907,22 @@ pub fn handle_lsp_message(state: &mut LspState, msg: &Json) -> Vec<Json> {
                 params.and_then(|p| p.get("textDocument")).and_then(|t| t.get("uri")).and_then(|v| v.as_str()),
                 params.and_then(|p| p.get("contentChanges")).and_then(|c| c.as_arr()),
             ) {
-                if let Some(text) = changes.last().and_then(|c| c.get("text")).and_then(|v| v.as_str()) {
-                    state.docs.insert(uri.to_string(), text.to_string());
-                    return vec![publish_diagnostics(uri, text)];
+                let mut current = state.docs.get(uri).cloned().unwrap_or_default();
+                let mut changed = false;
+                for ch in changes {
+                    if let Some(updated) = apply_content_change(&current, ch) {
+                        current = updated;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    state.docs.insert(uri.to_string(), current.clone());
+                    return vec![publish_diagnostics_with_caps(
+                        uri,
+                        &current,
+                        state.allowed_caps.as_ref(),
+                        state.provided_caps.as_ref(),
+                    )];
                 }
             }
             Vec::new()
@@ -653,6 +956,29 @@ pub fn handle_lsp_message(state: &mut LspState, msg: &Json) -> Vec<Json> {
             let uri = params.and_then(|p| p.get("textDocument")).and_then(|t| t.get("uri")).and_then(|v| v.as_str());
             let syms = uri.and_then(|u| state.docs.get(u)).map(|s| document_symbols(s)).unwrap_or_default();
             vec![jsonrpc_result(i, Json::Arr(syms))]
+        }
+        "textDocument/formatting" => {
+            let Some(i) = id else { return Vec::new() };
+            let uri = params.and_then(|p| p.get("textDocument")).and_then(|t| t.get("uri")).and_then(|v| v.as_str());
+            let res = uri
+                .and_then(|u| state.docs.get(u))
+                .and_then(|src| format_document_edits(src))
+                .map(Json::Arr)
+                .unwrap_or(Json::Null);
+            vec![jsonrpc_result(i, res)]
+        }
+        "textDocument/codeAction" => {
+            let Some(i) = id else { return Vec::new() };
+            let uri = params.and_then(|p| p.get("textDocument")).and_then(|t| t.get("uri")).and_then(|v| v.as_str());
+            let ctx_diags = params
+                .and_then(|p| p.get("context"))
+                .and_then(|c| c.get("diagnostics"))
+                .and_then(|d| d.as_arr())
+                .unwrap_or(&[]);
+            let actions = uri
+                .and_then(|u| state.docs.get(u).map(|src| build_code_actions(u, src, ctx_diags)))
+                .unwrap_or_default();
+            vec![jsonrpc_result(i, Json::Arr(actions))]
         }
         "shutdown" => {
             state.shutdown_requested = true;

@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 mod aes;
 mod agent;
+mod agent_primitives;
 mod ai_runtime;
 mod aie;
 mod asme;
@@ -10,6 +11,8 @@ mod codegen;
 mod domains;
 mod dx;
 mod effects;
+mod expr_ops;
+mod gates;
 mod ir;
 mod json;
 mod lexer;
@@ -26,10 +29,12 @@ mod repl_lsp;
 mod span;
 mod stdlib;
 mod sym;
+mod trust;
 mod types;
 mod units;
 mod vm;
 mod vm_stdlib;
+mod vm_value;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -46,6 +51,8 @@ mod tests_phase9;
 mod tests_cycle1;
 #[cfg(test)]
 mod tests_blood;
+#[cfg(test)]
+mod tests_v1;
 
 use ast::{DomainKind, Item};
 use printer::{estimate_tokens, format_program, pack_ai, unpack_ai};
@@ -152,6 +159,23 @@ fn main() {
         "infer" => require_file(&args, 2).and_then(|f| cmd_infer(&f, json_mode)),
         "cert" => require_file(&args, 2).and_then(|f| cmd_cert(&f, find_opt(&args, "-o").as_deref())),
         "cert-verify" => require_file(&args, 2).and_then(|cf| cmd_cert_verify(&cf, args.get(3).map(|s| s.as_str()))),
+        "cert-v2" => require_file(&args, 2).and_then(|f| cmd_cert_v2(&f, find_opt(&args, "-o").as_deref(), allow_unproved)),
+        "cert-v2-verify" => require_file(&args, 2).and_then(|cf| {
+            let src_opt = args.get(3).filter(|s| !s.starts_with('-')).map(String::as_str);
+            cmd_cert_v2_verify(&cf, src_opt, allow_unproved)
+        }),
+        "gate" => require_file(&args, 2).and_then(|f| cmd_gate(&f, &args, allow_unproved)),
+        "workspace-check" => require_file(&args, 2).and_then(|f| {
+            let res = dx::verify_workspace_manifest(Path::new(&f))?;
+            out_line(&res.stringify());
+            if res.get("ok").and_then(|v| v.as_bool()) == Some(true) { Ok(()) } else { Err("workspace check failed".into()) }
+        }),
+        "lint-safety" => require_file(&args, 2).and_then(|f| {
+            let src = fs::read_to_string(&f).map_err(|e| format!("failed to read '{}': {}", f, e))?;
+            let res = dx::lint_program_json_with_safety(&src)?;
+            out_line(&res.stringify());
+            if res.get("ok").and_then(|v| v.as_bool()) == Some(true) { Ok(()) } else { Err("lint-safety check failed".into()) }
+        }),
         "refine" => require_file(&args, 2).and_then(|f| cmd_refine(&f)),
         "fuzz" => cmd_fuzz(&args[2..]),
         "search" => args.get(2).ok_or_else(|| "missing search query".to_string()).and_then(|q| cmd_search(q)),
@@ -335,10 +359,11 @@ fn cmd_aie(args: &[String], json_mode: bool) -> Result<(), String> {
         .unwrap_or_else(aie::default_cache_dir);
     match sub {
         "check" => {
-            let file = args.get(1).ok_or_else(|| "usage: aleph aie check <file.al> [--cache-dir DIR] [--jobs N] [--json]".to_string())?;
+            let file = args.get(1).ok_or_else(|| "usage: aleph aie check <file.al> [--strict] [--cache-dir DIR] [--jobs N] [--json]".to_string())?;
             let jobs = find_opt(args, "--jobs").and_then(|s| s.parse::<usize>().ok()).unwrap_or(4);
+            let strict = args.iter().any(|a| a == "--strict");
             let src = fs::read_to_string(file).map_err(|e| format!("failed to read '{}': {}", file, e))?;
-            let rep = aie::incremental_check(&src, &cache_dir, jobs)?;
+            let rep = aie::incremental_check_with_policy(&src, &cache_dir, jobs, !strict)?;
             if json_mode {
                 out_line(&rep.to_json().stringify());
             } else {
@@ -350,15 +375,48 @@ fn cmd_aie(args: &[String], json_mode: bool) -> Result<(), String> {
             }
             if rep.has_errors() { Err("AIE verification failed".into()) } else { Ok(()) }
         }
+        "check-files" => {
+            let jobs = find_opt(args, "--jobs").and_then(|s| s.parse::<usize>().ok()).unwrap_or(4);
+            let mut paths = Vec::new();
+            let mut i = 1usize;
+            while i < args.len() {
+                let a = args[i].as_str();
+                if a == "--cache-dir" || a == "--jobs" {
+                    i += 2;
+                    continue;
+                }
+                if a == "--json" {
+                    i += 1;
+                    continue;
+                }
+                if a.starts_with('-') {
+                    return Err(format!("unknown flag '{}' for `aleph aie check-files`", a));
+                }
+                paths.push(PathBuf::from(a));
+                i += 1;
+            }
+            if paths.is_empty() {
+                return Err("usage: aleph aie check-files <f1> [f2...] [--cache-dir DIR] [--jobs N] [--json]".to_string());
+            }
+            let res = aie::incremental_check_files(&paths, &cache_dir, jobs)?;
+            out_line(&res.stringify());
+            if res.get("ok").and_then(|v| v.as_bool()) == Some(true) { Ok(()) } else { Err("AIE multi-file verification failed".into()) }
+        }
         "stats" => {
             out_line(&aie::cache_stats(&cache_dir).stringify());
             Ok(())
         }
         "prune" => {
-            out_line(&aie::cache_prune(&cache_dir)?.stringify());
+            let res = if let Some(mb_raw) = find_opt(args, "--max-bytes") {
+                let max_bytes = mb_raw.parse::<u64>().map_err(|e| format!("invalid --max-bytes '{}': {}", mb_raw, e))?;
+                aie::cache_prune_to_max_bytes(&cache_dir, max_bytes)?
+            } else {
+                aie::cache_prune(&cache_dir)?
+            };
+            out_line(&res.stringify());
             Ok(())
         }
-        other => Err(format!("unknown aie subcommand '{}' (expected check|stats|prune)", other)),
+        other => Err(format!("unknown aie subcommand '{}' (expected check|check-files|stats|prune)", other)),
     }
 }
 
@@ -368,7 +426,7 @@ fn print_usage() {
 Usage:
   aleph mcp     [--tools-json]           Start MCP stdio JSON-RPC 2.0 server (27 tools)
   aleph repl                             Interactive REPL (decls, let bindings, :check, :infer)
-  aleph lsp                              Start stdio LSP server (diagnostics, hover, symbols)
+  aleph lsp                              Start stdio LSP server (diagnostics, hover, symbols, formatting, codeAction)
   aleph spec                             Print compact v0.8.0 Grammar & Capability Card
   aleph effects <file.al> [--json] [--require-pure fn1,fn2]  Static transitive effect analysis
   aleph fill    <file.al> --hole <name> --expr <expr>        Fill hole, re-verify & emit cert
@@ -378,10 +436,16 @@ Usage:
   aleph bundle-verify <bundle.json>      Independently verify @ALEPH-BUNDLE-1 artifact
   aleph check   <file.al> [--json] [--allow-unproved]  Parallel type/unit/proof verification
   aleph prove   <file.al> [--json] [--allow-unproved]  Detailed formal proof obligations
+  aleph gate    <file.al> [--allow-unproved] [--require-pure a,b] [--allow-caps a,b] [--provide a,b] [--asme] [--lint-strict]
   aleph emit    <c|rust|wasm|wat|python|ts> <file.al> [-o out]  Multi-target codegen
   aleph infer   <file.al> [--json]       Infer missing postconditions & loop invariants
   aleph cert    <file.al> [-o out.json]  Emit tamper-evident @ALEPH-CERT-1 proof certificate
   aleph cert-verify <cert.json> [src.al] Independently verify @ALEPH-CERT-1 certificate
+  aleph cert-v2 <file.al> [-o out.json] [--allow-unproved]  Emit canonical @ALEPH-CERT-2 certificate
+  aleph cert-v2-verify <cert.json> [src.al] [--allow-unproved]  Verify @ALEPH-CERT-2 certificate
+  aleph aie     <check|check-files|stats|prune> ...  Incremental item/file cache (--strict, --max-bytes N)
+  aleph lint-safety <file.al>            Combined lint + ASME + AES capability JSON report
+  aleph workspace-check <aleph.workspace.json>  Verify multi-member workspace manifest & cap ceilings
   aleph refine  <file.al>                One-shot prove + infer + effects + distill + pack + cert JSON
   aleph fuzz    <file.al> [--iters N] [--fn name]  Refinement-aware property fuzz testing
   aleph search  <query>                  Sandboxed project code search (ALEPH_FS_ROOT)
@@ -629,6 +693,67 @@ fn cmd_cert_verify(cert_path: &str, src_path: Option<&str>) -> Result<(), String
     let msg = prover_ext::verify_proof_certificate(&cert_json, src_opt.as_deref())?;
     out_line(&msg);
     Ok(())
+}
+
+fn cmd_cert_v2(path: &str, out_opt: Option<&str>, allow_unproved: bool) -> Result<(), String> {
+    let src = fs::read_to_string(path).map_err(|e| format!("failed to read '{}': {}", path, e))?;
+    let opts = trust::CertOptions { allow_unproved, ..Default::default() };
+    let cert = trust::emit_cert_v2(&src, &opts)?.stringify();
+    if let Some(op) = out_opt {
+        write_file_ensuring_parent(op, cert.as_bytes())?;
+        out_line(&format!("Wrote @ALEPH-CERT-2 proof certificate ({} bytes) -> {}", cert.len(), op));
+    } else {
+        out_line(&cert);
+    }
+    Ok(())
+}
+
+fn cmd_cert_v2_verify(cert_path: &str, src_path: Option<&str>, allow_unproved: bool) -> Result<(), String> {
+    let cert_json = fs::read_to_string(cert_path).map_err(|e| format!("failed to read '{}': {}", cert_path, e))?;
+    let src_opt = match src_path {
+        Some(p) => Some(fs::read_to_string(p).map_err(|e| format!("failed to read '{}': {}", p, e))?),
+        None => None,
+    };
+    let empty_ring = std::collections::BTreeMap::new();
+    let res = if allow_unproved {
+        trust::verify_cert_v2_with_policy(&cert_json, src_opt.as_deref(), &empty_ring, true)
+    } else {
+        trust::verify_cert_v2(&cert_json, src_opt.as_deref(), &empty_ring)
+    };
+    out_line(&res.to_json().stringify());
+    if res.valid {
+        Ok(())
+    } else {
+        Err(format!("@ALEPH-CERT-2 verification failed ({})", res.status.as_str()))
+    }
+}
+
+fn parse_caps_opt(args: &[String], flag: &str) -> Result<Option<std::collections::BTreeSet<aes::Cap>>, String> {
+    let Some(raw) = find_opt(args, flag) else { return Ok(None); };
+    let mut set = std::collections::BTreeSet::new();
+    for tok in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let cap = aes::Cap::parse(tok).ok_or_else(|| format!("unknown capability '{}' in {}", tok, flag))?;
+        set.insert(cap);
+    }
+    Ok(Some(set))
+}
+
+fn cmd_gate(path: &str, args: &[String], allow_unproved: bool) -> Result<(), String> {
+    let src = fs::read_to_string(path).map_err(|e| format!("failed to read '{}': {}", path, e))?;
+    let require_pure = find_opt(args, "--require-pure")
+        .map(|s| s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect::<Vec<_>>())
+        .unwrap_or_default();
+    let policy = gates::GatePolicy {
+        allow_unproved,
+        require_pure,
+        allow_caps: parse_caps_opt(args, "--allow-caps")?,
+        provided_caps: parse_caps_opt(args, "--provide")?,
+        enforce_asme: args.iter().any(|a| a == "--asme"),
+        enforce_lint_strict: args.iter().any(|a| a == "--lint-strict"),
+    };
+    let verdict = gates::evaluate_source(&src, &policy)?;
+    out_line(&verdict.to_json().stringify());
+    if verdict.ok { Ok(()) } else { Err("verification gate failed".into()) }
 }
 
 fn cmd_refine(path: &str) -> Result<(), String> {

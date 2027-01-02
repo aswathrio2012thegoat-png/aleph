@@ -1,4 +1,5 @@
 use crate::ast::*;
+pub use crate::expr_ops::{negate_cond, subst_expr};
 use crate::prover::{eval_interval, prove_expr, Env, Interval, ProofRecord, ProofStatus};
 use crate::span::{Diagnostic, Span};
 use crate::sym::as_num;
@@ -1498,87 +1499,8 @@ impl Checker {
     }
 }
 
-pub fn negate_cond(c: &Expr) -> Expr {
-    match &c.kind {
-        ExprKind::Unary { op: UnOp::Not, expr } => (**expr).clone(),
-        ExprKind::Binary { op, lhs, rhs } => {
-            let flipped = match op {
-                BinOp::Lt => Some(BinOp::Ge),
-                BinOp::Le => Some(BinOp::Gt),
-                BinOp::Gt => Some(BinOp::Le),
-                BinOp::Ge => Some(BinOp::Lt),
-                BinOp::Eq => Some(BinOp::Ne),
-                BinOp::Ne => Some(BinOp::Eq),
-                _ => None,
-            };
-            if let Some(f) = flipped {
-                Expr::new(ExprKind::Binary { op: f, lhs: lhs.clone(), rhs: rhs.clone() }, c.span)
-            } else {
-                Expr::new(ExprKind::Unary { op: UnOp::Not, expr: Box::new(c.clone()) }, c.span)
-            }
-        }
-        _ => Expr::new(ExprKind::Unary { op: UnOp::Not, expr: Box::new(c.clone()) }, c.span),
-    }
-}
-
 fn rename_var(e: &Expr, from: &str, to: &str) -> Expr {
     subst_expr(e, from, &Expr::new(ExprKind::Var(to.to_string()), e.span))
-}
-
-pub fn subst_expr(e: &Expr, var: &str, replacement: &Expr) -> Expr {
-    let sp = e.span;
-    match &e.kind {
-        ExprKind::Var(n) if n == var => replacement.clone(),
-        ExprKind::Unary { op, expr } => Expr::new(
-            ExprKind::Unary { op: *op, expr: Box::new(subst_expr(expr, var, replacement)) },
-            sp,
-        ),
-        ExprKind::Binary { op, lhs, rhs } => Expr::new(
-            ExprKind::Binary {
-                op: *op,
-                lhs: Box::new(subst_expr(lhs, var, replacement)),
-                rhs: Box::new(subst_expr(rhs, var, replacement)),
-            },
-            sp,
-        ),
-        ExprKind::NamedCall { name, args } => Expr::new(
-            ExprKind::NamedCall {
-                name: name.clone(),
-                args: args
-                    .iter()
-                    .map(|a| NodeArg { key: a.key.clone(), value: subst_expr(&a.value, var, replacement), span: a.span })
-                    .collect(),
-            },
-            sp,
-        ),
-        ExprKind::Index { target, index } => Expr::new(
-            ExprKind::Index {
-                target: Box::new(subst_expr(target, var, replacement)),
-                index: Box::new(subst_expr(index, var, replacement)),
-            },
-            sp,
-        ),
-        ExprKind::If { cond, then_br, else_br } => Expr::new(
-            ExprKind::If {
-                cond: Box::new(subst_expr(cond, var, replacement)),
-                then_br: subst_block(then_br, var, replacement),
-                else_br: else_br.as_ref().map(|b| subst_block(b, var, replacement)),
-            },
-            sp,
-        ),
-        ExprKind::Block(b) => Expr::new(ExprKind::Block(subst_block(b, var, replacement)), sp),
-        _ => e.clone(),
-    }
-}
-
-fn subst_block(b: &Block, var: &str, replacement: &Expr) -> Block {
-    let stmts = b.stmts.iter().map(|s| match s {
-        Stmt::Expr { expr, span } => Stmt::Expr { expr: subst_expr(expr, var, replacement), span: *span },
-        Stmt::Return { value, span } => Stmt::Return { value: value.as_ref().map(|v| subst_expr(v, var, replacement)), span: *span },
-        other => other.clone(),
-    }).collect();
-    let tail = b.tail.as_ref().map(|t| Box::new(subst_expr(t, var, replacement)));
-    Block { stmts, tail, span: b.span }
 }
 
 fn lo_raw_fmt(v: f64) -> String {

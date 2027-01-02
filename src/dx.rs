@@ -439,6 +439,64 @@ pub fn lint_to_json(diags: &[Diagnostic]) -> Json {
     ])
 }
 
+fn diag_entry_json(source: &str, d: &Diagnostic) -> Json {
+    let sev = match d.severity {
+        Severity::Error => "error",
+        Severity::Warning => "warning",
+        Severity::Info | Severity::Proof | Severity::Prune => "info",
+    };
+    Json::obj(vec![
+        ("source", Json::s(source)),
+        ("code", Json::s(d.code)),
+        ("severity", Json::s(sev)),
+        ("line", Json::Num(d.span.line as f64)),
+        ("col", Json::Num(d.span.col as f64)),
+        ("message", Json::s(&d.message)),
+        ("hint", d.hint.as_deref().map(Json::s).unwrap_or(Json::Null)),
+    ])
+}
+
+/// Fast unified safety & style report for editors/agents combining:
+/// - `dx::lint_program` (`L001..L007`)
+/// - `asme::analyze_program` (`S001..S009`)
+/// - `aes::analyze_capabilities` (`C001`/`C002` + per-fn capability/failure summaries)
+pub fn lint_program_json_with_safety(src: &str) -> Result<Json, String> {
+    let prog = parse(src).map_err(|d| d.to_string())?;
+    let lint_diags = lint_program(&prog);
+    let asme_rep = crate::asme::analyze_program(&prog);
+    let aes_rep = crate::aes::analyze_capabilities(&prog, None, None);
+
+    let mut all_diags = Vec::with_capacity(
+        lint_diags.len() + asme_rep.diagnostics.len() + aes_rep.diagnostics.len(),
+    );
+    let mut error_count = 0usize;
+    let mut warning_count = 0usize;
+    for (source, slice) in [
+        ("lint", lint_diags.as_slice()),
+        ("asme", asme_rep.diagnostics.as_slice()),
+        ("aes", aes_rep.diagnostics.as_slice()),
+    ] {
+        for d in slice {
+            match d.severity {
+                Severity::Error => error_count += 1,
+                Severity::Warning => warning_count += 1,
+                _ => {}
+            }
+            all_diags.push(diag_entry_json(source, d));
+        }
+    }
+
+    Ok(Json::obj(vec![
+        ("ok", Json::Bool(error_count == 0)),
+        ("error_count", Json::Num(error_count as f64)),
+        ("warning_count", Json::Num(warning_count as f64)),
+        ("lint", lint_to_json(&lint_diags)),
+        ("memory", asme_rep.to_json()),
+        ("capabilities", aes_rep.to_json()),
+        ("diagnostics", Json::Arr(all_diags)),
+    ]))
+}
+
 // ---------- 5. Offline Package & Workspace Manager ----------
 
 #[derive(Debug, Clone)]
@@ -452,16 +510,69 @@ pub struct PackageManifest {
 }
 
 fn safe_rel_path(raw: &str) -> Result<String, String> {
+    use std::path::Component;
     let p = raw.trim();
-    if p.is_empty() || p.starts_with('/') || p.starts_with('\\') || p.contains("..") || p.contains('\0') {
+    if p.is_empty()
+        || p.starts_with('/')
+        || p.starts_with('\\')
+        || p.contains("..")
+        || p.contains('\0')
+        || (p.len() >= 2 && p.as_bytes()[1] == b':' && p.as_bytes()[0].is_ascii_alphabetic())
+    {
         return Err(format!("unsafe manifest path rejected: '{}'", raw));
     }
-    Ok(p.replace('\\', "/"))
+    let norm = p.replace('\\', "/");
+    for comp in Path::new(&norm).components() {
+        match comp {
+            Component::Normal(_) | Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!("unsafe manifest path rejected: '{}'", raw));
+            }
+        }
+    }
+    Ok(norm)
+}
+
+fn check_no_symlink_components(root: &Path, rel: &str) -> Result<Option<String>, String> {
+    use std::path::Component;
+    let mut cur = root.to_path_buf();
+    for comp in Path::new(rel).components() {
+        if let Component::Normal(seg) = comp {
+            cur.push(seg);
+            if let Ok(meta) = fs::symlink_metadata(&cur) {
+                if meta.file_type().is_symlink() {
+                    return Ok(Some(format!("path component '{}' is a symlink (refused)", rel)));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn parse_cap_set(arr: &[Json], label: &str) -> Result<BTreeSet<Cap>, String> {
+    let mut caps = BTreeSet::new();
+    for c in arr {
+        let cs = c
+            .as_str()
+            .ok_or_else(|| format!("{} capability entry must be string", label))?;
+        let cap = Cap::parse(cs).ok_or_else(|| format!("unknown capability '{}'", cs))?;
+        caps.insert(cap);
+    }
+    Ok(caps)
 }
 
 /// Verify an `aleph.pkg.json` manifest offline: checks capability grants, path safety,
 /// symlink refusal, and optional SHA-256 lockfile digests.
 pub fn verify_package_manifest(manifest_path: &Path) -> Result<Json, String> {
+    if fs::symlink_metadata(manifest_path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err(format!(
+            "manifest path '{}' is a symlink (refused)",
+            manifest_path.display()
+        ));
+    }
     let raw = fs::read_to_string(manifest_path).map_err(|e| format!("cannot read manifest: {}", e))?;
     let j = parse_json(&raw)?;
     let name = j.get("name").and_then(|v| v.as_str()).ok_or("manifest missing 'name'")?;
@@ -471,14 +582,13 @@ pub fn verify_package_manifest(manifest_path: &Path) -> Result<Json, String> {
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
 
-    let mut pkg_caps = BTreeSet::new();
-    if let Some(arr) = j.get("caps").and_then(|v| v.as_arr()) {
-        for c in arr {
-            let cs = c.as_str().ok_or("capability entry must be string")?;
-            let cap = Cap::parse(cs).ok_or_else(|| format!("unknown capability '{}'", cs))?;
-            pkg_caps.insert(cap);
+    let pkg_caps = match j.get("caps") {
+        Some(v) => {
+            let arr = v.as_arr().ok_or("manifest 'caps' must be an array")?;
+            parse_cap_set(arr, "manifest")?
         }
-    }
+        None => BTreeSet::new(),
+    };
 
     let mut issues: Vec<String> = Vec::new();
     let mut verified_files = 0usize;
@@ -500,6 +610,10 @@ pub fn verify_package_manifest(manifest_path: &Path) -> Result<Json, String> {
                         }
                     }
                 }
+            }
+            if let Some(sym_issue) = check_no_symlink_components(pkg_root, &rel)? {
+                issues.push(format!("dep '{}' {}", dn, sym_issue));
+                continue;
             }
             let target = pkg_root.join(&rel);
             if fs::symlink_metadata(&target).map(|m| m.file_type().is_symlink()).unwrap_or(false) {
@@ -526,6 +640,196 @@ pub fn verify_package_manifest(manifest_path: &Path) -> Result<Json, String> {
         ("version", Json::s(version)),
         ("caps", Json::Arr(pkg_caps.iter().map(|c| Json::s(c.as_str())).collect())),
         ("verified_files", Json::Num(verified_files as f64)),
+        ("issues", Json::Arr(issues.iter().map(|s| Json::s(s)).collect())),
+    ]))
+}
+
+/// Verify a multi-member `aleph.workspace.json` offline:
+/// - Rejects `..`, absolute paths, Windows drive prefixes, and symlink escapes (on any path component).
+/// - Enforces workspace-level capability ceiling (`caps`) across every member package.
+/// - Verifies every member's `aleph.pkg.json` offline via `verify_package_manifest`.
+pub fn verify_workspace_manifest(ws_path: &Path) -> Result<Json, String> {
+    if fs::symlink_metadata(ws_path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err(format!(
+            "workspace manifest path '{}' is a symlink (refused)",
+            ws_path.display()
+        ));
+    }
+    let raw = fs::read_to_string(ws_path)
+        .map_err(|e| format!("cannot read workspace manifest: {}", e))?;
+    let j = parse_json(&raw)?;
+    let name = j.get("name").and_then(|v| v.as_str()).unwrap_or("workspace");
+    let version = j.get("version").and_then(|v| v.as_str()).unwrap_or("0.1.0");
+    let ws_root = ws_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let ws_root_canon = fs::canonicalize(ws_root).ok();
+
+    let ws_caps = match j.get("caps") {
+        Some(v) => {
+            let arr = v.as_arr().ok_or("workspace 'caps' must be an array")?;
+            parse_cap_set(arr, "workspace")?
+        }
+        None => BTreeSet::new(),
+    };
+
+    let members_arr = j
+        .get("members")
+        .and_then(|v| v.as_arr())
+        .ok_or("workspace manifest missing 'members' array")?;
+
+    let mut issues: Vec<String> = Vec::new();
+    let mut member_reports: Vec<Json> = Vec::new();
+    let mut seen_paths: BTreeSet<String> = BTreeSet::new();
+    let mut seen_names: BTreeSet<String> = BTreeSet::new();
+    let mut verified_members = 0usize;
+
+    for m_val in members_arr {
+        let raw_member = m_val
+            .as_str()
+            .ok_or("workspace member entry must be a string path")?;
+        let rel = safe_rel_path(raw_member)?;
+        if !seen_paths.insert(rel.clone()) {
+            issues.push(format!("duplicate workspace member path '{}'", rel));
+            continue;
+        }
+        if let Some(sym_issue) = check_no_symlink_components(ws_root, &rel)? {
+            let msg = format!("member '{}' {}", raw_member, sym_issue);
+            issues.push(msg.clone());
+            member_reports.push(Json::obj(vec![
+                ("path", Json::s(&rel)),
+                ("ok", Json::Bool(false)),
+                ("issues", Json::Arr(vec![Json::s(msg)])),
+            ]));
+            continue;
+        }
+
+        let candidate = ws_root.join(&rel);
+        let manifest_path = if rel.ends_with("aleph.pkg.json") || candidate.is_file() {
+            candidate
+        } else {
+            candidate.join("aleph.pkg.json")
+        };
+
+        if fs::symlink_metadata(&manifest_path)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            let msg = format!("member '{}' manifest '{}' is a symlink (refused)", raw_member, manifest_path.display());
+            issues.push(msg.clone());
+            member_reports.push(Json::obj(vec![
+                ("path", Json::s(&rel)),
+                ("ok", Json::Bool(false)),
+                ("issues", Json::Arr(vec![Json::s(msg)])),
+            ]));
+            continue;
+        }
+
+        if let Some(ref root_canon) = ws_root_canon {
+            if manifest_path.exists() {
+                if let Ok(m_canon) = fs::canonicalize(&manifest_path) {
+                    if !m_canon.starts_with(root_canon) {
+                        let msg = format!("member '{}' escapes workspace root (refused)", raw_member);
+                        issues.push(msg.clone());
+                        member_reports.push(Json::obj(vec![
+                            ("path", Json::s(&rel)),
+                            ("ok", Json::Bool(false)),
+                            ("issues", Json::Arr(vec![Json::s(msg)])),
+                        ]));
+                        continue;
+                    }
+                }
+            }
+        }
+
+        match verify_package_manifest(&manifest_path) {
+            Ok(rep) => {
+                let m_name = rep
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(raw_member)
+                    .to_string();
+                let mut m_issues: Vec<String> = rep
+                    .get("issues")
+                    .and_then(|v| v.as_arr())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let m_caps_arr = rep
+                    .get("caps")
+                    .and_then(|v| v.as_arr())
+                    .map(|a| a.to_vec())
+                    .unwrap_or_default();
+                for c_val in &m_caps_arr {
+                    if let Some(cs) = c_val.as_str() {
+                        match Cap::parse(cs) {
+                            Some(cap) if !ws_caps.contains(&cap) => {
+                                m_issues.push(format!(
+                                    "capability '{}' exceeds workspace ceiling",
+                                    cs
+                                ));
+                            }
+                            None => {
+                                m_issues.push(format!("unknown capability '{}'", cs));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if !seen_names.insert(m_name.clone()) {
+                    m_issues.push(format!("duplicate workspace package name '{}'", m_name));
+                }
+                let m_ok = m_issues.is_empty()
+                    && rep.get("ok").and_then(|v| v.as_bool()) == Some(true);
+                if m_ok {
+                    verified_members += 1;
+                } else {
+                    for mi in &m_issues {
+                        issues.push(format!("member '{}': {}", m_name, mi));
+                    }
+                }
+                member_reports.push(Json::obj(vec![
+                    ("name", Json::s(&m_name)),
+                    ("path", Json::s(&rel)),
+                    ("ok", Json::Bool(m_ok)),
+                    ("caps", Json::Arr(m_caps_arr)),
+                    (
+                        "verified_files",
+                        rep.get("verified_files").cloned().unwrap_or(Json::Num(0.0)),
+                    ),
+                    (
+                        "issues",
+                        Json::Arr(m_issues.iter().map(|s| Json::s(s)).collect()),
+                    ),
+                ]));
+            }
+            Err(e) => {
+                let msg = format!("member '{}': {}", raw_member, e);
+                issues.push(msg.clone());
+                member_reports.push(Json::obj(vec![
+                    ("path", Json::s(&rel)),
+                    ("ok", Json::Bool(false)),
+                    ("issues", Json::Arr(vec![Json::s(msg)])),
+                ]));
+            }
+        }
+    }
+
+    Ok(Json::obj(vec![
+        ("ok", Json::Bool(issues.is_empty())),
+        ("name", Json::s(name)),
+        ("version", Json::s(version)),
+        ("caps", Json::Arr(ws_caps.iter().map(|c| Json::s(c.as_str())).collect())),
+        ("member_count", Json::Num(members_arr.len() as f64)),
+        ("verified_members", Json::Num(verified_members as f64)),
+        ("members", Json::Arr(member_reports)),
         ("issues", Json::Arr(issues.iter().map(|s| Json::s(s)).collect())),
     ]))
 }

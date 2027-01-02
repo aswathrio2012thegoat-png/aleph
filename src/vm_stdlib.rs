@@ -5,39 +5,15 @@
 //! channels & par_map, HTTP/1.1 & RFC 6455 WebSocket codecs, sandboxed FS,
 //! content-addressed pkg digests, and JSON/Base64/Hex helpers to `.al` programs.
 
+use crate::agent_primitives::{json_repair, validate_schema, AgentContext};
 use crate::json::{parse_json, Json};
 use crate::stdlib::{self, BloomFilter, InMemoryDb, LruCache, PersistentMap, Point2D, ProtoValue, QuadTree2D};
-use crate::vm::{MapKey, Value};
+use crate::vm_value::{MapKey, Value};
+pub use crate::vm_value::HandleKind;
 use std::collections::BTreeMap;
-use std::fmt;
 use std::sync::mpsc;
 
 const MAX_HANDLES: usize = 4096;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HandleKind {
-    Db,
-    QuadTree,
-    PersistentMap,
-    Bloom,
-    Lru,
-    Channel,
-    AgentCtx,
-}
-
-impl fmt::Display for HandleKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            HandleKind::Db => write!(f, "db"),
-            HandleKind::QuadTree => write!(f, "qt"),
-            HandleKind::PersistentMap => write!(f, "pmap"),
-            HandleKind::Bloom => write!(f, "bloom"),
-            HandleKind::Lru => write!(f, "lru"),
-            HandleKind::Channel => write!(f, "chan"),
-            HandleKind::AgentCtx => write!(f, "ctx"),
-        }
-    }
-}
 
 #[derive(Default)]
 pub struct RuntimeHandles {
@@ -47,7 +23,7 @@ pub struct RuntimeHandles {
     blooms: Vec<BloomFilter>,
     lrus: Vec<LruCache<String, Value>>,
     chans: Vec<(mpsc::SyncSender<Value>, mpsc::Receiver<Value>)>,
-    ctxs: Vec<crate::ai_runtime::AgentContext>,
+    ctxs: Vec<AgentContext>,
 }
 
 fn opt_some(v: Value) -> Value {
@@ -682,7 +658,7 @@ pub fn call_stdlib_builtin(name: &str, args: &[Value], handles: &mut RuntimeHand
         "json_repair" => {
             if args.len() != 1 { return Some(Err("json_repair expects (raw_str)".into())); }
             match require_str(&args[0], "json_repair") {
-                Ok(raw) => match crate::ai_runtime::json_repair(&raw) {
+                Ok(raw) => match json_repair(&raw) {
                     Ok(j) => Ok(res_ok(json_to_value(&j))),
                     Err(e) => Ok(res_err(e)),
                 },
@@ -694,7 +670,7 @@ pub fn call_stdlib_builtin(name: &str, args: &[Value], handles: &mut RuntimeHand
             (|| {
                 let v = value_to_json(&args[0])?;
                 let sc = value_to_json(&args[1])?;
-                match crate::ai_runtime::validate_schema(&v, &sc) {
+                match validate_schema(&v, &sc) {
                     Ok(()) => Ok(res_ok(Value::Bool(true))),
                     Err(e) => Ok(res_err(e)),
                 }
@@ -712,7 +688,7 @@ pub fn call_stdlib_builtin(name: &str, args: &[Value], handles: &mut RuntimeHand
                 }
                 let av = value_to_json(&args[1])?;
                 let sc = value_to_json(&args[2])?;
-                if let Err(e) = crate::ai_runtime::validate_schema(&av, &sc) {
+                if let Err(e) = validate_schema(&av, &sc) {
                     return Ok(res_err(format!("schema error for tool '{}': {}", tname, e)));
                 }
                 let mut out = BTreeMap::new();
@@ -729,7 +705,7 @@ pub fn call_stdlib_builtin(name: &str, args: &[Value], handles: &mut RuntimeHand
             (|| {
                 let cap = args[0].as_u64()? as usize;
                 let id = handles.ctxs.len();
-                handles.ctxs.push(crate::ai_runtime::AgentContext::new(cap));
+                handles.ctxs.push(AgentContext::new(cap));
                 Ok(Value::Handle(HandleKind::AgentCtx, id))
             })()
         }

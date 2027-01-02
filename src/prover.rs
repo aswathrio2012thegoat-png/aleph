@@ -876,7 +876,7 @@ pub fn prove_expr(goal: &Expr, env: &Env, label: &str) -> ProofRecord {
                 let g1 = Expr::new(ExprKind::Binary { op: *op, lhs: Box::new(t.clone()), rhs: rhs.clone() }, goal.span);
                 let r1 = prove_expr(&g1, &tenv, label);
                 let mut eenv = env.clone();
-                eenv.assume(&crate::types::negate_cond(cond));
+                eenv.assume(&crate::expr_ops::negate_cond(cond));
                 let g2 = Expr::new(ExprKind::Binary { op: *op, lhs: Box::new(el.clone()), rhs: rhs.clone() }, goal.span);
                 let r2 = prove_expr(&g2, &eenv, label);
                 if r1.status == ProofStatus::Proved && r2.status == ProofStatus::Proved {

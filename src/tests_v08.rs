@@ -658,7 +658,8 @@ fn v08_phase4_repl_and_lsp() {
         ),
     ]);
     let d2 = repl_lsp::handle_lsp_message(&mut state, &good_chg);
-    assert!(d2[0].get("params").unwrap().get("diagnostics").unwrap().as_arr().unwrap().is_empty());
+    let arr2 = d2[0].get("params").unwrap().get("diagnostics").unwrap().as_arr().unwrap();
+    assert!(arr2.iter().all(|d| d.get("severity").and_then(|v| v.as_f64()) != Some(1.0)), "unexpected error in d2={:?}", d2);
 
     let hover = parse_json(r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///t.al"},"position":{"line":1,"character":4}}}"#).unwrap();
     let hr = repl_lsp::handle_lsp_message(&mut state, &hover);
