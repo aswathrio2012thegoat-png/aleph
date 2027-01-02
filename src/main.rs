@@ -1,9 +1,14 @@
 #![allow(dead_code)]
+mod aes;
 mod agent;
 mod ai_runtime;
+mod aie;
+mod asme;
 mod ast;
+mod avf;
 mod codegen;
 mod domains;
+mod dx;
 mod effects;
 mod ir;
 mod json;
@@ -39,6 +44,8 @@ mod tests_v08;
 mod tests_phase9;
 #[cfg(test)]
 mod tests_cycle1;
+#[cfg(test)]
+mod tests_blood;
 
 use ast::{DomainKind, Item};
 use printer::{estimate_tokens, format_program, pack_ai, unpack_ai};
@@ -176,6 +183,109 @@ fn main() {
             let out = find_opt(&args, "-o");
             file.and_then(|f| cmd_unpack(&f, out.as_deref()))
         }
+        "aie" => cmd_aie(&args[2..], json_mode),
+        "safety" => require_file(&args, 2).and_then(|f| {
+            let (_src, prog) = read_parse(&f)?;
+            let with_ir = args.iter().any(|a| a == "--with-ir");
+            if with_ir {
+                let rep = asme::verify_with_ir(&prog);
+                out_line(&rep.to_json().stringify());
+                if !rep.ok() { return Err("ASME safety check failed".into()); }
+                Ok(())
+            } else {
+                let rep = asme::analyze_program(&prog);
+                if json_mode {
+                    out_line(&rep.to_json().stringify());
+                } else {
+                    for d in &rep.diagnostics { out_line(&d.to_string()); }
+                    out_line(&format!("ASME safety: {} ({} error(s))", if rep.has_errors() { "FAILED" } else { "OK" }, rep.diagnostics.len()));
+                }
+                if rep.has_errors() { Err("ASME safety check failed".into()) } else { Ok(()) }
+            }
+        }),
+        "caps" => require_file(&args, 2).and_then(|f| {
+            let (_src, prog) = read_parse(&f)?;
+            let allow = find_opt(&args, "--allow-caps").map(|s| {
+                s.split(',').filter_map(aes::Cap::parse).collect::<std::collections::BTreeSet<_>>()
+            });
+            let prov = find_opt(&args, "--provide").map(|s| {
+                s.split(',').filter_map(aes::Cap::parse).collect::<std::collections::BTreeSet<_>>()
+            });
+            let rep = aes::analyze_capabilities(&prog, allow.as_ref(), prov.as_ref());
+            out_line(&rep.to_json().stringify());
+            if rep.has_errors() { Err("AES capability check failed".into()) } else { Ok(()) }
+        }),
+        "mock-test" => {
+            let seed = find_opt(&args, "--seed").and_then(|s| s.parse::<u64>().ok()).unwrap_or(42);
+            out_line(&aes::TestServiceEnv::run_self_test(seed).stringify());
+            Ok(())
+        }
+        "verify-prop" => {
+            let seed = find_opt(&args, "--seed").and_then(|s| s.parse::<u64>().ok()).unwrap_or(7);
+            let trials = find_opt(&args, "--trials").and_then(|s| s.parse::<usize>().ok()).unwrap_or(200);
+            let replay = find_opt(&args, "--replay");
+            let demo_fail = args.iter().any(|a| a == "--demo-fail");
+            let res = if demo_fail {
+                avf::check_property_i64("bounded_1000", seed, trials, 0, 100_000, replay.as_deref(), |x| x <= 1000)
+            } else {
+                avf::check_property_i64("abs_nonneg", seed, trials, -1_000_000, 1_000_000, replay.as_deref(), |x| x.saturating_abs() >= 0)
+            };
+            out_line(&res.to_json().stringify());
+            if res.verdict == avf::Verdict::Violated { Err("property violated".into()) } else { Ok(()) }
+        }
+        "model-check" => {
+            let kind = find_opt(&args, "--demo").unwrap_or_else(|| "mutex".into());
+            let max_states = find_opt(&args, "--max-states").and_then(|s| s.parse::<usize>().ok()).unwrap_or(4096);
+            let rep = avf::run_demo_model(&kind, max_states);
+            out_line(&rep.to_json().stringify());
+            if rep.verdict == avf::Verdict::Violated { Err("model check violated".into()) } else { Ok(()) }
+        }
+        "fmt-check" => require_file(&args, 2).and_then(|f| {
+            let src = fs::read_to_string(&f).map_err(|e| format!("failed to read '{}': {}", f, e))?;
+            let (clean, _) = dx::format_check(&src)?;
+            if json_mode {
+                out_line(&json::Json::obj(vec![("file", json::Json::s(&f)), ("formatted", json::Json::Bool(clean))]).stringify());
+            } else {
+                out_line(if clean { "OK (formatted)" } else { "NEEDS_FORMAT" });
+            }
+            if clean { Ok(()) } else { Err("file is not canonically formatted".into()) }
+        }),
+        "lint" => require_file(&args, 2).and_then(|f| {
+            let (_src, prog) = read_parse(&f)?;
+            let diags = dx::lint_program(&prog);
+            let strict = args.iter().any(|a| a == "--strict");
+            if json_mode {
+                out_line(&dx::lint_to_json(&diags).stringify());
+            } else {
+                for d in &diags { out_line(&d.to_string()); }
+                out_line(&format!("lint: {} warning(s)", diags.len()));
+            }
+            if strict && !diags.is_empty() { Err("lint failed under --strict".into()) } else { Ok(()) }
+        }),
+        "derive" => require_file(&args, 2).and_then(|f| {
+            let src = fs::read_to_string(&f).map_err(|e| format!("failed to read '{}': {}", f, e))?;
+            let ty = find_opt(&args, "--type").ok_or("missing --type <StructName>")?;
+            let tr_raw = find_opt(&args, "--traits").unwrap_or_else(|| "Eq,Clone,Default,Show".into());
+            let traits: Vec<&str> = tr_raw.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+            let gen = dx::expand_derives(&src, &ty, &traits)?;
+            if json_mode {
+                out_line(&json::Json::obj(vec![("type", json::Json::s(&ty)), ("generated", json::Json::s(&gen))]).stringify());
+            } else {
+                out_str(&gen);
+            }
+            Ok(())
+        }),
+        "pkg-check" => require_file(&args, 2).and_then(|f| {
+            let res = dx::verify_package_manifest(Path::new(&f))?;
+            out_line(&res.stringify());
+            if res.get("ok").and_then(|v| v.as_bool()) == Some(true) { Ok(()) } else { Err("package check failed".into()) }
+        }),
+        "conc-demo" => {
+            let tasks = find_opt(&args, "--tasks").and_then(|s| s.parse::<usize>().ok()).unwrap_or(16);
+            let workers = find_opt(&args, "--workers").and_then(|s| s.parse::<usize>().ok()).unwrap_or(4);
+            out_line(&dx::run_concurrency_demo(tasks, workers).stringify());
+            Ok(())
+        }
         "fmt" => require_file(&args, 2).and_then(|f| cmd_fmt(&f)),
         other => Err(format!("unknown command '{}'. Run `aleph help`.", other)),
     };
@@ -215,6 +325,40 @@ fn cmd_effects(path: &str, json_mode: bool, require_pure: &[String]) -> Result<(
         Err(format!("purity check failed: {} violation(s)", diags.len()))
     } else {
         Ok(())
+    }
+}
+
+fn cmd_aie(args: &[String], json_mode: bool) -> Result<(), String> {
+    let sub = args.first().map(String::as_str).unwrap_or("stats");
+    let cache_dir = find_opt(args, "--cache-dir")
+        .map(PathBuf::from)
+        .unwrap_or_else(aie::default_cache_dir);
+    match sub {
+        "check" => {
+            let file = args.get(1).ok_or_else(|| "usage: aleph aie check <file.al> [--cache-dir DIR] [--jobs N] [--json]".to_string())?;
+            let jobs = find_opt(args, "--jobs").and_then(|s| s.parse::<usize>().ok()).unwrap_or(4);
+            let src = fs::read_to_string(file).map_err(|e| format!("failed to read '{}': {}", file, e))?;
+            let rep = aie::incremental_check(&src, &cache_dir, jobs)?;
+            if json_mode {
+                out_line(&rep.to_json().stringify());
+            } else {
+                out_line(&format!(
+                    "AIE check: {} items | {} hit / {} miss ({:.0}%) | jobs={} | proved={} refuted={} unproved={} err={} | {:.2}ms",
+                    rep.total_items, rep.hits, rep.misses, rep.hit_rate() * 100.0,
+                    rep.jobs_used, rep.proved, rep.refuted, rep.unproved, rep.errors, rep.elapsed_ms
+                ));
+            }
+            if rep.has_errors() { Err("AIE verification failed".into()) } else { Ok(()) }
+        }
+        "stats" => {
+            out_line(&aie::cache_stats(&cache_dir).stringify());
+            Ok(())
+        }
+        "prune" => {
+            out_line(&aie::cache_prune(&cache_dir)?.stringify());
+            Ok(())
+        }
+        other => Err(format!("unknown aie subcommand '{}' (expected check|stats|prune)", other)),
     }
 }
 
